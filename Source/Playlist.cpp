@@ -38,10 +38,14 @@
 #include "SynthGlobals.h"
 #include "ofxJSONElement.h"
 
+#include <algorithm>
+#include <cmath>
+
 static const float kTimelineMargin = 6;
 static const float kTrackHeight = 30;
 static const float kTrackGap = 4;
 static const float kResizeZone = 10; //touch-friendly edge handle width
+static const float kLabelWidth = 60; //tap zone that toggles track mute
 static const int kDefaultNumTracks = 4;
 static const int kEditorRows = 12;
 static const float kEditorCellH = 12;
@@ -190,6 +194,11 @@ void Playlist::OnTransportAdvanced(float amount)
 {
    if (!mEnabled)
    {
+      // Don't leave notes sounding or audio positioned while disabled;
+      // keep the windows current so re-enabling doesn't burst.
+      FlushPendingOffs(gTime);
+      for (auto& entry : mAudioSamples)
+         entry.second->Reset();
       mLastWindowEnd = TheTransport->GetMeasureTime(gTime) + amount;
       return;
    }
@@ -265,7 +274,10 @@ void Playlist::Poll()
    CaptureAutomation();
    EnsureAudioLoaded();
    SyncSnapshotEditor();
-   TriggerSnapshotClips();
+   if (mEnabled)
+      TriggerSnapshotClips();
+   else
+      mFirstPollDone = false;
 }
 
 void Playlist::Process(double time)
@@ -873,7 +885,12 @@ void Playlist::DrawModule()
       ofRect(timeline.x, rowTop, timeline.width, kTrackHeight);
 
       if (track < (int)mGrid.GetTracks().size())
-         DrawTextNormal(mGrid.GetTracks()[track].name, timeline.x + 4, rowTop + 12);
+      {
+         std::string name = mGrid.GetTracks()[track].name;
+         if (mGrid.GetTracks()[track].muted)
+            name += " (M)";
+         DrawTextNormal(name, timeline.x + 4, rowTop + 12);
+      }
    }
    ofSetColor(255, 255, 255, 25);
    for (int bar = 0; bar <= mNumBars; bar += 4)
@@ -1178,9 +1195,18 @@ void Playlist::OnClicked(float x, float y, bool right)
       return;
    }
 
-   int track = TrackAt(x);
+   int track = TrackAt(y);
    if (track >= 0 && TimelineRect().contains(x, y))
    {
+      if (x < TimelineRect().x + kLabelWidth)
+      {
+         // Tap the track label to mute/unmute: touch-first, no menus needed.
+         bool muted = track < (int)mGrid.GetTracks().size() ? mGrid.GetTracks()[track].muted : false;
+         mGrid.SetTrackMuted(track, !muted);
+         mDragClipId = -1;
+         mDragMode = DragMode::None;
+         return;
+      }
       // Tap-to-add: touch-first, no modifier keys needed.
       PlaylistClipType kind = PlaylistClipType::Note;
       if (track < (int)mGrid.GetTracks().size())

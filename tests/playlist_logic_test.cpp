@@ -55,6 +55,18 @@ int main()
    Check(grid.GetClipsAtBar(8.0).size() == 1, "clips at bar");
    Check(grid.GetClipsAtBar(2.0).empty(), "no clips at empty bar");
 
+   // Track mute.
+   {
+      PlaylistGrid muteGrid;
+      int noteTrack = muteGrid.AddTrack(PlaylistClipType::Note, "lead");
+      int otherTrack = muteGrid.AddTrack(PlaylistClipType::Audio, "drums");
+      muteGrid.SetTrackMuted(noteTrack, true);
+      Check(muteGrid.GetTracks()[0].muted && !muteGrid.GetTracks()[1].muted, "track mute toggles");
+      muteGrid.SetTrackMuted(otherTrack, true);
+      muteGrid.SetTrackMuted(999, false); //unknown track is ignored
+      Check(muteGrid.GetTracks()[0].muted && muteGrid.GetTracks()[1].muted, "mute persists");
+   }
+
    // Loop-aware trigger detection.
    Check(PlaylistGrid::BeatsToBars(4.0, 4.0) == 1.0, "beats to bars");
    Check(PlaylistGrid::BeatsToBars(2.0, 0.0) == 0.0, "beats to bars guards zero");

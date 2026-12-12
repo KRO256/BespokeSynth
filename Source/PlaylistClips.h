@@ -183,6 +183,18 @@ public:
    const std::vector<PlaylistTrack>& GetTracks() const { return mTracks; }
    const std::vector<PlaylistClip>& GetClips() const { return mClips; }
 
+   void SetTrackMuted(int trackIndex, bool muted)
+   {
+      for (auto& track : mTracks)
+      {
+         if (track.index == trackIndex)
+         {
+            track.muted = muted;
+            return;
+         }
+      }
+   }
+
    bool LoopEnabled() const { return mLoopEnabled; }
    int LoopStart() const { return mLoopStart; }
    int LoopEnd() const { return mLoopEnd; }

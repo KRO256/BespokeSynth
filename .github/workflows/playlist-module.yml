@@ -1,0 +1,220 @@
+# CI for the playlist module branch (fork-friendly).
+# The existing Azure Pipelines setup stays untouched; this workflow mirrors
+# its build matrix so pushes to feature/playlist-module get per-OS results
+# (Linux/Windows/macOS builds, Android APK, unsigned iOS IPA) as artifacts.
+name: playlist-module
+
+on:
+  push:
+    branches:
+      - feature/playlist-module
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - name: clang-format check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format
+          clang-format --version
+          git ls-files -- ':(glob)Source/**/*.cpp' ':(glob)Source/**/*.h' | xargs clang-format --dry-run --Werror
+
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - name: submodules
+        run: git submodule update --init --recursive --depth 1
+      - name: apt dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y \
+              devscripts \
+              libxcb-cursor-dev \
+              libxcb-keysyms1-dev \
+              libxcb-util-dev \
+              libxkbcommon-dev \
+              libxkbcommon-x11-dev \
+              ninja-build \
+              xcb \
+              libgtk-3-dev \
+              libwebkit2gtk-4.0 \
+              libwebkit2gtk-4.0-dev \
+              libcurl4-openssl-dev \
+              alsa \
+              alsa-tools \
+              libasound2-dev \
+              libjack-dev \
+              libfreetype6-dev \
+              libxinerama-dev \
+              libxcb-xinerama0 \
+              libxinerama1 \
+              x11proto-xinerama-dev \
+              libxrandr-dev \
+              libgl1-mesa-dev \
+              libxcursor-dev \
+              libxcursor1 \
+              libxcb-cursor-dev \
+              libxcb-cursor0 \
+              libusb-1.0.0-dev \
+              patchelf
+      - name: configure
+        run: cmake -Bbuild -GNinja -DCMAKE_BUILD_TYPE=Release -DBESPOKE_PORTABLE=True -DBESPOKE_WERROR=True
+      - name: build
+        run: cmake --build build --config Release --target BespokeSynth
+      - name: package
+        run: |
+          mkdir -p nightly
+          tar -cvzf nightly/BespokeSynth-Linux.tar.gz build/Source/BespokeSynth_artefacts/Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BespokeSynth-Linux
+          path: nightly/
+          retention-days: 7
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - name: submodules
+        run: git submodule update --init --recursive --depth 1
+      - name: configure
+        run: cmake -Bbuild -A x64 -DCMAKE_BUILD_TYPE=Release -DBESPOKE_PORTABLE=True -DBESPOKE_WERROR=True
+      - name: build
+        run: cmake --build build --config Release --target BespokeSynth
+      - name: package
+        run: |
+          mkdir nightly
+          Compress-Archive -Path build/Source/BespokeSynth_artefacts/Release/* -DestinationPath nightly/BespokeSynth-Windows.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BespokeSynth-Windows
+          path: nightly/
+          retention-days: 7
+
+  macos:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - name: submodules
+        run: git submodule update --init --recursive --depth 1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+      - name: configure
+        run: cmake -Bbuild -GNinja -DCMAKE_BUILD_TYPE=Release -DBESPOKE_PORTABLE=True -DBESPOKE_WERROR=True
+      - name: build
+        run: cmake --build build --config Release --target BespokeSynth
+      - name: package
+        run: |
+          mkdir -p nightly
+          ditto -c -k --sequesterRsrc --keepParent build/Source/BespokeSynth_artefacts/Release/BespokeSynth.app nightly/BespokeSynth-macOS.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BespokeSynth-macOS
+          path: nightly/
+          retention-days: 7
+
+  android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - name: submodules
+        run: git submodule update --init --recursive --depth 1
+      - name: host tool dependencies
+        run: |
+          set -e
+          sudo apt-get update
+          sudo apt-get install -y \
+              libfreetype6-dev \
+              libfontconfig1-dev \
+              libx11-dev \
+              libxrandr-dev \
+              libxinerama-dev \
+              libxcursor-dev \
+              libasound2-dev
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: install sdk packages
+        run: |
+          set -e
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install \
+              "platforms;android-35" \
+              "ndk;27.2.12479018" \
+              "cmake;3.31.6" > /dev/null
+      - name: build with gradle
+        run: |
+          set -e
+          cd scripts/android
+          ./gradlew --no-daemon --stacktrace assembleRelease -PbespokeNightly=false
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BespokeSynth-Android
+          path: scripts/android/app/build/outputs/apk/release/app-release.apk
+          retention-days: 7
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 5
+      - name: submodules
+        run: git submodule update --init --recursive --depth 1
+      - name: configure
+        run: |
+          set -e
+          cmake -Bbuild-ios -GXcode -DCMAKE_SYSTEM_NAME=iOS -DBESPOKE_NIGHTLY=True \
+              -DBESPOKE_IOS_BUNDLE_ID=com.example.bespokesynth.ci
+      - name: build unsigned
+        run: |
+          set -e
+          xcodebuild -project build-ios/BespokeSynth.xcodeproj -scheme BespokeSynth -configuration Release \
+              -destination generic/platform=iOS -derivedDataPath build-ios/DerivedData \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              build
+      - name: package unsigned ipa
+        run: |
+          set -e
+          app=build-ios/Source/BespokeSynth_artefacts/Release/BespokeSynth.app
+          if codesign -dv "$app" 2>/dev/null; then
+            echo "BespokeSynth.app is signed, refusing to publish it"
+            exit 1
+          fi
+          mkdir -p build-ios/ipa/Payload
+          cp -R "$app" build-ios/ipa/Payload/
+          (cd build-ios/ipa && zip -qry ../BespokeSynth-iOS-unsigned.ipa Payload)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BespokeSynth-iOS-unsigned
+          path: build-ios/BespokeSynth-iOS-unsigned.ipa
+          retention-days: 7
