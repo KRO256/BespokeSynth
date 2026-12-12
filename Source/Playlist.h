@@ -213,7 +213,7 @@ private:
 
    bool mAudioPollerAdded{ false };
    PatchCableSource* mNoteCable{ nullptr };
-   std::vector<PatchCableSource*> mLaneCables;
+   std::map<int, PatchCableSource*> mLaneCables; //keyed by lane id
    PatchCableSource* mAudioCable{ nullptr };
 
    moodycamel::ReaderWriterQueue<NoteMessage> mCaptureQueue{ 256 };

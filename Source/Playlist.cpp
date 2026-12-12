@@ -254,12 +254,12 @@ void Playlist::FlushPendingOffs(double time)
 void Playlist::OutputAutomation(double bar, double time)
 {
    double beatsPerBar = BeatsPerBar();
-   for (size_t t = 0; t < mLaneCables.size(); ++t)
+   for (const auto& lane : mGrid.GetLanes())
    {
-      if (t >= mGrid.GetLanes().size())
-         continue;
-      const PlaylistLane& lane = mGrid.GetLanes()[t];
       if (lane.muted)
+         continue;
+      auto cableIt = mLaneCables.find(lane.id);
+      if (cableIt == mLaneCables.end() || cableIt->second == nullptr)
          continue;
       const PlaylistClip* active = nullptr;
       for (const auto& clip : mGrid.GetClips())
@@ -272,7 +272,7 @@ void Playlist::OutputAutomation(double bar, double time)
       float value = 0;
       if (!PlaylistGrid::EvaluateAutomation(*active, (bar - active->startBar) * beatsPerBar, value))
          continue;
-      for (auto* cable : mLaneCables[t]->GetPatchCables())
+      for (auto* cable : cableIt->second->GetPatchCables())
       {
          IUIControl* target = dynamic_cast<IUIControl*>(cable->GetTarget());
          if (target == nullptr)
@@ -432,7 +432,8 @@ void Playlist::FireSnapshotClip(const PlaylistClip& clip)
 
 void Playlist::Process(double time)
 {
-   IAudioReceiver* target = GetTarget(AudioCableIndex());
+   int audioIdx = AudioCableIndex();
+   IAudioReceiver* target = (audioIdx >= 0) ? GetTarget(audioIdx) : nullptr;
    if (!mEnabled || target == nullptr)
       return;
 
@@ -617,21 +618,30 @@ int Playlist::AudioCableIndex()
 
 void Playlist::SyncLaneCables()
 {
-   // Lane cables parallel lane order; the note cable stays at index 0.
-   // Removing a lane deletes its cable (and drops its patches), matching
-   // the lane's clips being deleted too.
-   while ((int)mLaneCables.size() < mGrid.GetNumLanes())
+   // Lane cables are keyed by lane id, so removing a middle lane deletes
+   // exactly its own cable (and drops its patches), matching the lane's
+   // clips being deleted too.
+   for (const auto& lane : mGrid.GetLanes())
    {
-      PatchCableSource* cable = new PatchCableSource(this, kConnectionType_UIControl);
-      cable->SetAllowMultipleTargets(true);
-      AddPatchCableSource(cable);
-      mLaneCables.push_back(cable);
+      if (mLaneCables.find(lane.id) == mLaneCables.end())
+      {
+         PatchCableSource* cable = new PatchCableSource(this, kConnectionType_UIControl);
+         cable->SetAllowMultipleTargets(true);
+         AddPatchCableSource(cable);
+         mLaneCables[lane.id] = cable;
+      }
    }
-   while ((int)mLaneCables.size() > mGrid.GetNumLanes())
+   for (auto it = mLaneCables.begin(); it != mLaneCables.end();)
    {
-      PatchCableSource* cable = mLaneCables.back();
-      mLaneCables.pop_back();
-      RemovePatchCableSource(cable); //also deletes the cable and its patches
+      if (mGrid.FindLaneById(it->first) == nullptr)
+      {
+         RemovePatchCableSource(it->second); //also deletes the cable and its patches
+         it = mLaneCables.erase(it);
+      }
+      else
+      {
+         ++it;
+      }
    }
 }
 
@@ -730,13 +740,6 @@ void Playlist::LayoutControls()
    mCaptureCheckbox->SetShowing(mView == View::Editor);
    mOctDownButton->SetShowing(mView == View::Editor && IsNoteClipSelected());
    mOctUpButton->SetShowing(mView == View::Editor && IsNoteClipSelected());
-   if (mView == View::Editor)
-   {
-      mLinkButton->SetPosition(60, 20);
-      mCaptureCheckbox->SetPosition(115, 20);
-      mOctDownButton->SetPosition(165, 20);
-      mOctUpButton->PositionTo(mOctDownButton, kAnchor_Right_Padded);
-   }
    mLoopStartSlider->SetShowing(mLoopEnabled);
    mLoopEndSlider->SetShowing(mLoopEnabled);
    if (mLoopEnabled)
@@ -1491,6 +1494,16 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
          laneId = mGrid.GetLanes().back().id;
       if (laneId >= 0 && mGrid.GetNumLanes() > 1)
       {
+         // Drop loaded samples for the lane's clips before they are deleted.
+         for (const auto* doomed : mGrid.GetClipsOnLane(laneId))
+         {
+            auto existing = mAudioSamples.find(doomed->id);
+            if (existing != mAudioSamples.end())
+            {
+               delete existing->second;
+               mAudioSamples.erase(existing);
+            }
+         }
          mGrid.RemoveLane(laneId);
          SyncLaneCables();
          if (mGrid.FindClipById(mSelectedClipId) == nullptr)
@@ -1621,9 +1634,9 @@ void Playlist::SaveState(FileStreamOut& out)
    // dynamic lane cable count stays aligned with the grid).
    // Order: note, lane outputs in lane order, audio output.
    mNoteCable->SaveState(out);
-   out << (int)mLaneCables.size();
-   for (auto* cable : mLaneCables)
-      cable->SaveState(out);
+   out << (int)mGrid.GetNumLanes();
+   for (const auto& lane : mGrid.GetLanes())
+      mLaneCables[lane.id]->SaveState(out);
    mAudioCable->SaveState(out);
 }
 
@@ -1653,15 +1666,15 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
 
    if (rev >= 4)
    {
-      // Current format: note, lane outputs, audio output.
+      // Current format: note, lane outputs in lane order, audio output.
       mNoteCable->LoadState(in);
       int numLaneCables = 0;
       in >> numLaneCables;
       PatchCableSource* dummy = nullptr;
       for (int i = 0; i < numLaneCables; ++i)
       {
-         if (i < (int)mLaneCables.size())
-            mLaneCables[i]->LoadState(in);
+         if (i < mGrid.GetNumLanes() && mLaneCables.find(mGrid.GetLanes()[i].id) != mLaneCables.end())
+            mLaneCables[mGrid.GetLanes()[i].id]->LoadState(in);
          else
          {
             if (dummy == nullptr)
@@ -1691,6 +1704,8 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
    // rev 0/1 saves predate explicit cables: the base class already
    // restored the note output above, other cables stay unpatched.
    ClearAudioSamples();
+   mCurrentKind = PlaylistClipType::Note;
+   mKindButton->SetLabel("kind:note");
    mSelectedClipId = -1;
    mDragClipId = -1;
    mDragMode = DragMode::None;
