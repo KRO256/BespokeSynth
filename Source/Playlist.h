@@ -105,7 +105,10 @@ private:
    double BarAt(float x);
    const PlaylistClip* ClipAt(float x, float y);
    bool IsNoteClipSelected() const;
+   bool IsSnapshotClipSelected() const;
    PlaylistClip* SelectedClip();
+   void LayoutControls();
+   float ControlsBottom() const;
    float EditorTop() const;
    ofRectangle EditorRect();
    int EditorCols() const;
@@ -115,6 +118,9 @@ private:
    void RecordCapturedNote(const NoteMessage& note);
    void ScheduleNoteClips(double windowStart, double windowEnd);
    void FlushPendingOffs(double time);
+   void SyncSnapshotEditor();
+   void TriggerSnapshotClips();
+   void FireSnapshotClip(const PlaylistClip& clip);
 
    PlaylistGrid mGrid;
    TransportListenerInfo* mTransportListenerInfo{ nullptr };
@@ -136,6 +142,9 @@ private:
    ClickButton* mOctDownButton{ nullptr };
    ClickButton* mOctUpButton{ nullptr };
    Checkbox* mCaptureCheckbox{ nullptr };
+   IntSlider* mSnapshotIndexSlider{ nullptr };
+   int mSnapshotIndexEdit{ 0 };
+   int mSnapshotSyncClipId{ -2 };
    bool mCaptureArmed{ false };
    bool mAudioPollerAdded{ false };
    int mEditOctave{ 4 };
@@ -149,6 +158,8 @@ private:
    };
    std::vector<PendingNoteOff> mPendingOffs;
    double mLastWindowEnd{ 0 };
+   double mLastPollBar{ 0 };
+   bool mFirstPollDone{ false };
 
    int mSelectedClipId{ -1 };
    int mDragClipId{ -1 };

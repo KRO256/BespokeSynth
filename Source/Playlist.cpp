@@ -29,6 +29,7 @@
 #include "Playlist.h"
 #include "ModularSynth.h"
 #include "NoteCanvas.h"
+#include "Snapshots.h"
 #include "SynthGlobals.h"
 #include "ofxJSONElement.h"
 
@@ -121,6 +122,8 @@ void Playlist::CreateUIControls()
    mLoopStartSlider = new IntSlider(this, "loop start", -1, -1, mWidth - 6, 15, &mLoopStart, 0, mNumBars);
    mLoopEndSlider = new IntSlider(this, "loop end", -1, -1, mWidth - 6, 15, &mLoopEnd, 0, mNumBars);
 
+   mSnapshotIndexSlider = new IntSlider(this, "snap idx", -1, -1, mWidth - 6, 15, &mSnapshotIndexEdit, 0, 31);
+
    mLoopCheckbox->PositionTo(mResetButton, kAnchor_Right_Padded);
    mDeleteButton->PositionTo(mLoopCheckbox, kAnchor_Right_Padded);
    mDuplicateButton->PositionTo(mDeleteButton, kAnchor_Right_Padded);
@@ -128,11 +131,6 @@ void Playlist::CreateUIControls()
    mCaptureCheckbox->PositionTo(mLinkButton, kAnchor_Right_Padded);
    mOctDownButton->PositionTo(mCaptureCheckbox, kAnchor_Right_Padded);
    mOctUpButton->PositionTo(mOctDownButton, kAnchor_Right_Padded);
-   mLoopStartSlider->PositionTo(mResetButton, kAnchor_Below);
-   mLoopEndSlider->PositionTo(mLoopStartSlider, kAnchor_Below);
-
-   mLoopStartSlider->SetShowing(mLoopEnabled);
-   mLoopEndSlider->SetShowing(mLoopEnabled);
 }
 
 void Playlist::Init()
@@ -141,6 +139,9 @@ void Playlist::Init()
    mTransportListenerInfo = TheTransport->AddListener(this, kInterval_4n, OffsetInfo(0, true), false);
    TheTransport->AddAudioPoller(this);
    mAudioPollerAdded = true;
+   mLastWindowEnd = 0;
+   mLastPollBar = 0;
+   mFirstPollDone = false;
 }
 
 void Playlist::OnTimeEvent(double time)
@@ -230,6 +231,67 @@ void Playlist::FlushPendingOffs(double time)
 void Playlist::Poll()
 {
    DrainCaptureQueue();
+   SyncSnapshotEditor();
+   TriggerSnapshotClips();
+}
+
+bool Playlist::IsSnapshotClipSelected() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   return clip != nullptr && clip->type == PlaylistClipType::Snapshot;
+}
+
+void Playlist::SyncSnapshotEditor()
+{
+   if (mSelectedClipId == mSnapshotSyncClipId)
+      return;
+   mSnapshotSyncClipId = mSelectedClipId;
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   if (clip != nullptr && clip->type == PlaylistClipType::Snapshot)
+      mSnapshotIndexEdit = clip->snapshotIndex;
+}
+
+void Playlist::TriggerSnapshotClips()
+{
+   double now = TheTransport->GetMeasureTime(gTime);
+   if (!mFirstPollDone)
+   {
+      mLastPollBar = now;
+      mFirstPollDone = true;
+      return;
+   }
+   if (now < mLastPollBar - 1e-6)
+   {
+      // Backward jump (reset, loop wrap, scrub): fire clips at the landing point.
+      for (const auto& clip : mGrid.GetClips())
+      {
+         if (clip.type == PlaylistClipType::Snapshot && clip.startBar > now - 0.001 && clip.startBar <= now)
+            FireSnapshotClip(clip);
+      }
+   }
+   else
+   {
+      for (const auto& clip : mGrid.GetClips())
+      {
+         if (clip.type != PlaylistClipType::Snapshot)
+            continue;
+         if (clip.trackIndex >= 0 && clip.trackIndex < (int)mGrid.GetTracks().size() && mGrid.GetTracks()[clip.trackIndex].muted)
+            continue;
+         if (PlaylistGrid::IsBarTriggered(clip.startBar, mLastPollBar, now, mLoopEnabled, mLoopStart, mLoopEnd))
+            FireSnapshotClip(clip);
+      }
+   }
+   mLastPollBar = now;
+}
+
+void Playlist::FireSnapshotClip(const PlaylistClip& clip)
+{
+   if (clip.reference.empty())
+      return;
+   Snapshots* snapshots = dynamic_cast<Snapshots*>(TheSynth->FindModule(clip.reference));
+   if (snapshots == nullptr || !snapshots->HasSnapshot(clip.snapshotIndex))
+      return;
+   snapshots->SetSnapshot(clip.snapshotIndex, gTime);
 }
 
 void Playlist::DrainCaptureQueue()
@@ -298,7 +360,38 @@ PlaylistClip* Playlist::SelectedClip()
 
 float Playlist::TimelineTop() const
 {
-   return (mLoopEnabled ? 74 : 40) + 8;
+   return ControlsBottom() + 8;
+}
+
+float Playlist::ControlsBottom() const
+{
+   float bottom = 37;
+   if (IsSnapshotClipSelected())
+      bottom += 17;
+   if (mLoopEnabled)
+      bottom += 34;
+   return bottom;
+}
+
+void Playlist::LayoutControls()
+{
+   float y = 37;
+   bool showSnapshot = IsSnapshotClipSelected();
+   mSnapshotIndexSlider->SetShowing(showSnapshot);
+   if (showSnapshot)
+   {
+      mSnapshotIndexSlider->SetPosition(3, y);
+      y += 17;
+   }
+   mLoopStartSlider->SetShowing(mLoopEnabled);
+   mLoopEndSlider->SetShowing(mLoopEnabled);
+   if (mLoopEnabled)
+   {
+      mLoopStartSlider->SetPosition(3, y);
+      y += 17;
+      mLoopEndSlider->SetPosition(3, y);
+      y += 17;
+   }
 }
 
 ofRectangle Playlist::TimelineRect()
@@ -364,7 +457,7 @@ float Playlist::EditorTop() const
 
 ofRectangle Playlist::EditorRect()
 {
-   if (!IsNoteClipSelected())
+   if (!IsNoteClipSelected() && !IsSnapshotClipSelected())
       return ofRectangle(0, 0, 0, 0);
    return ofRectangle(kTimelineMargin, EditorTop(), mWidth - kTimelineMargin * 2, kEditorRows * kEditorCellH + 16);
 }
@@ -413,6 +506,9 @@ void Playlist::DrawModule()
    mPositionSlider->SetExtents(0, mNumBars);
    mLoopStartSlider->SetExtents(0, mNumBars);
    mLoopEndSlider->SetExtents(0, mNumBars);
+   mSnapshotIndexSlider->SetExtents(0, 31);
+
+   LayoutControls();
 
    mPositionSlider->Draw();
    mResetButton->Draw();
@@ -423,6 +519,7 @@ void Playlist::DrawModule()
    mCaptureCheckbox->Draw();
    mOctDownButton->Draw();
    mOctUpButton->Draw();
+   mSnapshotIndexSlider->Draw();
    mLoopStartSlider->Draw();
    mLoopEndSlider->Draw();
 
@@ -479,6 +576,8 @@ void Playlist::DrawModule()
       std::string label = ClipTypeName(clip.type);
       if (!clip.reference.empty())
          label += ">" + clip.reference;
+      if (clip.type == PlaylistClipType::Snapshot)
+         label += " #" + ofToString(clip.snapshotIndex);
       DrawTextNormal(label, rect.x + 4, rect.y + 12);
 
       // Embedded note preview dots.
@@ -505,15 +604,21 @@ void Playlist::DrawModule()
       ofLine(x, timeline.y - 2, x, timeline.y + timeline.height + 2);
    }
 
+   // Editor area for the selected note or snapshot clip.
+   if (IsNoteClipSelected() || IsSnapshotClipSelected())
+   {
+      ofRectangle editor = EditorRect();
+      ofFill();
+      ofSetColor(0, 0, 0, 90);
+      ofRect(editor);
+   }
+
    // Piano-roll editor for the selected note clip.
    if (IsNoteClipSelected())
    {
       ofRectangle editor = EditorRect();
       int cols = EditorCols();
       float cellW = editor.width / cols;
-      ofFill();
-      ofSetColor(0, 0, 0, 90);
-      ofRect(editor);
       for (int row = 0; row < kEditorRows; ++row)
       {
          for (int col = 0; col < cols; ++col)
@@ -548,10 +653,32 @@ void Playlist::DrawModule()
       }
    }
 
+   // Info panel for the selected snapshot clip.
+   if (IsSnapshotClipSelected())
+   {
+      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+      ofRectangle editor = EditorRect();
+      ofSetColor(255, 255, 255, 200);
+      DrawTextNormal("fires snapshot #" + ofToString(clip->snapshotIndex) + " at bar " + ofToString(clip->startBar, 1), editor.x + 4, editor.y + 14);
+      std::string source = clip->reference.empty() ? std::string("(no source: use link)") : clip->reference;
+      Snapshots* snapshots = clip->reference.empty() ? nullptr : dynamic_cast<Snapshots*>(TheSynth->FindModule(clip->reference));
+      if (snapshots == nullptr && !clip->reference.empty())
+      {
+         ofSetColor(255, 120, 80);
+         DrawTextNormal("missing source: " + clip->reference, editor.x + 4, editor.y + 30);
+      }
+      else
+      {
+         ofSetColor(255, 255, 255, 200);
+         DrawTextNormal("source: " + source, editor.x + 4, editor.y + 30);
+      }
+   }
+
    if (mCaptureArmed)
    {
       ofSetColor(255, 80, 80);
-      DrawTextNormal("recording into selected note clip...", kTimelineMargin, EditorTop() + (IsNoteClipSelected() ? EditorRect().height + 4 : 0));
+      bool editorShown = IsNoteClipSelected() || IsSnapshotClipSelected();
+      DrawTextNormal("recording into selected note clip...", kTimelineMargin, EditorTop() + (editorShown ? EditorRect().height + 4 : 0));
    }
 }
 
@@ -559,7 +686,7 @@ void Playlist::GetModuleDimensions(float& width, float& height)
 {
    width = mWidth;
    height = TimelineTop() + TimelineHeight() + kTimelineMargin;
-   if (IsNoteClipSelected())
+   if (IsNoteClipSelected() || IsSnapshotClipSelected())
       height = EditorTop() + kEditorRows * kEditorCellH + 16 + kTimelineMargin;
    if (mCaptureArmed)
       height += 14;
@@ -570,16 +697,20 @@ void Playlist::OnClicked(float x, float y, bool right)
    if (right)
       return;
 
-   // Piano-roll editor first.
-   if (IsNoteClipSelected() && EditorRect().contains(x, y))
+   // Piano-roll editor first (note clips). Taps in the snapshot info
+   // panel do nothing.
+   if ((IsNoteClipSelected() || IsSnapshotClipSelected()) && EditorRect().contains(x, y))
    {
-      ofRectangle editor = EditorRect();
-      int cols = EditorCols();
-      float cellW = editor.width / cols;
-      int col = (int)std::floor((x - editor.x) / cellW);
-      int row = (int)std::floor((y - editor.y - 14) / kEditorCellH);
-      if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
-         ToggleEditorNote(col, row);
+      if (IsNoteClipSelected())
+      {
+         ofRectangle editor = EditorRect();
+         int cols = EditorCols();
+         float cellW = editor.width / cols;
+         int col = (int)std::floor((x - editor.x) / cellW);
+         int row = (int)std::floor((y - editor.y - 14) / kEditorCellH);
+         if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
+            ToggleEditorNote(col, row);
+      }
       mDragClipId = -1;
       mDragMode = DragMode::None;
       return;
@@ -698,9 +829,15 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
    if (button == mLinkButton)
    {
       PlaylistClip* clip = SelectedClip();
-      if (clip == nullptr || clip->type != PlaylistClipType::Note)
+      if (clip == nullptr)
          return;
-      std::vector<std::string> names = TheSynth->GetModuleNames<NoteCanvas*>();
+      std::vector<std::string> names;
+      if (clip->type == PlaylistClipType::Note)
+         names = TheSynth->GetModuleNames<NoteCanvas*>();
+      else if (clip->type == PlaylistClipType::Snapshot)
+         names = TheSynth->GetModuleNames<Snapshots*>();
+      else
+         return;
       if (names.empty())
       {
          clip->reference.clear();
@@ -711,6 +848,8 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
          clip->reference = names.front();
       else
          clip->reference = *it;
+      if (clip->type == PlaylistClipType::Snapshot)
+         mSnapshotSyncClipId = -2; //force editor resync
       return;
    }
    if (button == mOctDownButton)
@@ -759,6 +898,12 @@ void Playlist::IntSliderUpdated(IntSlider* slider, int oldVal, double time)
       mGrid.SetLoop(mLoopEnabled, mLoopStart, mLoopEnd);
       if (mLoopEnabled)
          SyncLoopToTransport(time);
+   }
+   if (slider == mSnapshotIndexSlider)
+   {
+      PlaylistClip* clip = SelectedClip();
+      if (clip != nullptr && clip->type == PlaylistClipType::Snapshot)
+         clip->snapshotIndex = mSnapshotIndexEdit;
    }
 }
 
@@ -809,6 +954,10 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
    mDragMode = DragMode::None;
    mPendingOffs.clear();
    mCaptureArmed = false;
+   mSnapshotSyncClipId = -2;
+   mLastWindowEnd = 0;
+   mLastPollBar = 0;
+   mFirstPollDone = false;
    mLoopStartSlider->SetShowing(mLoopEnabled);
    mLoopEndSlider->SetShowing(mLoopEnabled);
 }
