@@ -148,10 +148,13 @@ endif()
 
 if(NOT BESPOKE_SYSTEM_JUCE)
   message(STATUS "Using JUCE from ${BESPOKE_JUCE_LOCATION}")
-  if(APPLE AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
+  if(APPLE AND BESPOKE_DESKTOP AND NOT DEFINED ENV{MACOSX_DEPLOYMENT_TARGET})
     # JUCE builds its juceaide helper in a separate host configure that doesn't inherit our
     # deployment target. Without one, newer SDKs target the current macOS, where JUCE 7 uses
     # APIs that are obsoleted (a hard error) rather than just deprecated.
+    # Only set this for desktop macOS builds: with the Xcode generator, an iOS build's
+    # nested host configure inherits this env var and compiler detection fails on
+    # toolchains that no longer support such an old minimum version.
     set(ENV{MACOSX_DEPLOYMENT_TARGET} 10.13)
   endif()
   add_subdirectory(${BESPOKE_JUCE_LOCATION} ${CMAKE_BINARY_DIR}/JUCE EXCLUDE_FROM_ALL)

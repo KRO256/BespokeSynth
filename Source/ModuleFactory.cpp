@@ -223,6 +223,7 @@
 #include "SampleCapturer.h"
 #include "NoteQuantizer.h"
 #include "PlaySequencer.h"
+#include "Playlist.h"
 #include "UnstablePitch.h"
 #include "UnstableModWheel.h"
 #include "UnstablePressure.h"
@@ -504,6 +505,7 @@ ModuleFactory::ModuleFactory()
    REGISTER(BoundsToPulse, boundstopulse, kModuleCategory_Pulse);
    REGISTER(SongBuilder, songbuilder, kModuleCategory_Other);
    REGISTER(TimelineControl, timelinecontrol, kModuleCategory_Other);
+   REGISTER(Playlist, playlist, kModuleCategory_Other);
    REGISTER(PulseFlag, pulseflag, kModuleCategory_Pulse);
    REGISTER(PulseDisplayer, pulsedisplayer, kModuleCategory_Pulse);
    REGISTER(BufferShuffler, buffershuffler, kModuleCategory_Audio);

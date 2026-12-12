@@ -719,6 +719,9 @@ target_sources(BespokeSynth PRIVATE
     PitchToValue.h
     PlaySequencer.cpp
     PlaySequencer.h
+    Playlist.cpp
+    Playlist.h
+    PlaylistClips.h
     PolyphonyMgr.cpp
     PolyphonyMgr.h
     Polyrhythms.cpp
@@ -1203,6 +1206,16 @@ if (APPLE)
              POST_BUILD
              COMMAND ${CMAKE_SOURCE_DIR}/scripts/installer_macOS/make_installer.sh "${output_dir}" "${CMAKE_SOURCE_DIR}/scripts/installer_macOS" "${BESPOKE_NIGHTLY_DIR}" "${CMAKE_PROJECT_VERSION}"
              )
+endif()
+
+# Playlist logic unit tests. Off by default so desktop/mobile/CI builds are unaffected.
+option(BESPOKE_BUILD_TESTS "Build playlist logic unit tests (no external dependencies)" OFF)
+if(BESPOKE_BUILD_TESTS)
+   include(CTest)
+   add_executable(playlist_logic_test ../tests/playlist_logic_test.cpp)
+   target_include_directories(playlist_logic_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+   target_compile_features(playlist_logic_test PRIVATE cxx_std_17)
+   add_test(NAME playlist_logic_test COMMAND playlist_logic_test)
 endif()
 
 # CI Pipeline {{{
