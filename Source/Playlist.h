@@ -60,16 +60,34 @@ public:
 
    void SaveState(FileStreamOut& out) override;
    void LoadState(FileStreamIn& in, int rev) override;
-   int GetModuleSaveStateRev() const override { return 0; }
+   int GetModuleSaveStateRev() const override { return 1; }
 
    bool IsEnabled() const override { return true; }
 
+protected:
+   void OnClicked(float x, float y, bool right) override;
+   bool MouseMoved(float x, float y) override;
+   void MouseReleased() override;
+
 private:
+   enum class DragMode
+   {
+      None,
+      Move,
+      Resize
+   };
+
    //IDrawableModule
    void DrawModule() override;
    void GetModuleDimensions(float& width, float& height) override;
 
    void SyncLoopToTransport(double time);
+   float TimelineTop() const;
+   ofRectangle TimelineRect();
+   ofRectangle ClipRect(const PlaylistClip& clip);
+   int TrackAt(float y);
+   double BarAt(float x);
+   const PlaylistClip* ClipAt(float x, float y);
 
    PlaylistGrid mGrid;
    TransportListenerInfo* mTransportListenerInfo{ nullptr };
@@ -85,4 +103,15 @@ private:
    IntSlider* mLoopStartSlider{ nullptr };
    IntSlider* mLoopEndSlider{ nullptr };
    ClickButton* mResetButton{ nullptr };
+   ClickButton* mDeleteButton{ nullptr };
+   ClickButton* mDuplicateButton{ nullptr };
+
+   int mSelectedClipId{ -1 };
+   int mDragClipId{ -1 };
+   DragMode mDragMode{ DragMode::None };
+   float mPressX{ 0 };
+   float mPressY{ 0 };
+   double mPressStartBar{ 0 };
+   double mPressLengthBars{ 1 };
+   int mPressTrack{ 0 };
 };
