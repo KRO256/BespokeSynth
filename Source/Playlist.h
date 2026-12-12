@@ -88,7 +88,7 @@ public:
 
    void SaveState(FileStreamOut& out) override;
    void LoadState(FileStreamIn& in, int rev) override;
-   int GetModuleSaveStateRev() const override { return 5; }
+   int GetModuleSaveStateRev() const override { return 6; }
 
    bool ShouldSuppressAutomaticOutputCable() override { return true; }
    bool ShouldSavePatchCableSources() const override { return false; }
@@ -143,15 +143,14 @@ private:
    bool IsAutomationClipSelected() const;
    bool IsAudioClipSelected() const;
    PlaylistClip* SelectedClip();
-   void SyncLaneCables();
-   int AudioCableIndex();
+   void SyncLaneOutputs();
    void LayoutControls();
    float EditorTop() const;
    ofRectangle EditorRect();
    int EditorCols() const;
    double BeatsPerBar() const;
    const char* KindName(PlaylistClipType type) const;
-   void CycleKind();
+   void CycleLaneKind();
    void ToggleEditorNote(int col, int row);
    void ToggleAutomationPoint(int col, int row);
    void SyncLaneNameEntry();
@@ -178,12 +177,12 @@ private:
    int mNumBars{ 32 };
 
    View mView{ View::Timeline };
-   PlaylistClipType mCurrentKind{ PlaylistClipType::Note };
+   PlaylistClipType mLaneKind{ PlaylistClipType::Note };
 
    FloatSlider* mPositionSlider{ nullptr };
    ClickButton* mResetButton{ nullptr };
    Checkbox* mLoopCheckbox{ nullptr };
-   ClickButton* mKindButton{ nullptr };
+   ClickButton* mLaneKindButton{ nullptr };
    ClickButton* mDeleteButton{ nullptr };
    ClickButton* mDuplicateButton{ nullptr };
    ClickButton* mEditButton{ nullptr };
@@ -216,8 +215,8 @@ private:
 
    bool mAudioPollerAdded{ false };
    std::map<int, AdditionalNoteCable*> mLaneNoteCables; //keyed by lane id
-   std::map<int, PatchCableSource*> mLaneCables; //keyed by lane id
-   PatchCableSource* mAudioCable{ nullptr };
+   std::map<int, PatchCableSource*> mLaneCables; //automation outputs, keyed by lane id
+   std::map<int, PatchCableSource*> mLaneAudioCables; //audio outputs, keyed by lane id
 
    moodycamel::ReaderWriterQueue<NoteMessage> mCaptureQueue{ 256 };
 

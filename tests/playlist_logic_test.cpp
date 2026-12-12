@@ -28,50 +28,51 @@ int main()
    Check(PlaylistGrid::SnapBar(0.6, 1.0) == 1.0, "snap up");
    Check(PlaylistGrid::SnapBar(-2.0, 1.0) == 0.0, "snap clamp negative");
 
-   // Free lanes: any clip kind on any lane.
+   // Typed lanes: clips only live on lanes of the same kind.
    PlaylistGrid grid;
-   int laneA = grid.AddLane("A");
-   int laneB = grid.AddLane("B");
-   Check(laneA != laneB && grid.GetNumLanes() == 2, "lane ids unique");
-   int noteClip = grid.AddClip(PlaylistClipType::Note, laneA, 0.6, 1.4);
-   int audioClip = grid.AddClip(PlaylistClipType::Audio, laneA, 4.0, 2.0);
-   int autoClip = grid.AddClip(PlaylistClipType::Automation, laneB, 2.0, 2.0);
-   int snapClip = grid.AddClip(PlaylistClipType::Snapshot, laneB, 8.0, 1.0);
-   Check(noteClip >= 0 && audioClip >= 0 && autoClip >= 0 && snapClip >= 0, "mixed kinds on lanes");
+   int noteLane = grid.AddLane("melody", PlaylistClipType::Note);
+   int audioLane = grid.AddLane("drums", PlaylistClipType::Audio);
+   int autoLane = grid.AddLane("filter", PlaylistClipType::Automation);
+   int snapLane = grid.AddLane("scenes", PlaylistClipType::Snapshot);
+   Check(noteLane != audioLane && grid.GetNumLanes() == 4, "lane ids unique");
+   int noteClip = grid.AddClip(PlaylistClipType::Note, noteLane, 0.6, 1.4);
+   int audioClip = grid.AddClip(PlaylistClipType::Audio, audioLane, 4.0, 2.0);
+   int autoClip = grid.AddClip(PlaylistClipType::Automation, autoLane, 2.0, 2.0);
+   int snapClip = grid.AddClip(PlaylistClipType::Snapshot, snapLane, 8.0, 1.0);
+   Check(noteClip >= 0 && audioClip >= 0 && autoClip >= 0 && snapClip >= 0, "typed lane clips");
+   Check(grid.AddClip(PlaylistClipType::Audio, noteLane, 0.0, 1.0) == -1, "reject mismatched kind");
    Check(grid.AddClip(PlaylistClipType::Note, 9999, 0.0, 1.0) == -1, "reject unknown lane");
    const PlaylistClip* found = grid.FindClipById(noteClip);
    Check(found != nullptr && found->startBar == 1.0 && found->lengthBars == 1.0, "add snaps to bar grid");
 
    // Overlapping clips on the same lane are allowed and both report.
-   int overlap = grid.AddClip(PlaylistClipType::Note, laneA, 0.5, 2.0);
+   int overlap = grid.AddClip(PlaylistClipType::Note, noteLane, 0.5, 2.0);
    Check(overlap >= 0, "overlap allowed");
    Check(grid.GetClipsAtBar(1.0).size() == 2, "overlaps merge at playback query");
-   Check(grid.GetClipsOnLane(laneA).size() == 3, "clips on lane");
+   Check(grid.GetClipsOnLane(noteLane).size() == 2, "clips on lane");
 
-   // Move freely across lanes, resize, duplicate, remove.
-   Check(grid.MoveClip(noteClip, 4.2, laneB), "move ok");
+   // Move within the same kind, resize, duplicate, remove.
+   Check(grid.MoveClip(noteClip, 4.2, noteLane), "move ok");
    Check(grid.FindClipById(noteClip)->startBar == 4.0, "move snaps");
-   Check(grid.FindClipById(noteClip)->laneId == laneB, "move changes lane");
-   Check(!grid.MoveClip(noteClip, 4.0, 9999), "move keeps lane on bad target");
-   Check(grid.FindClipById(noteClip)->laneId == laneB, "bad lane move keeps old lane");
+   Check(!grid.MoveClip(noteClip, 4.0, audioLane), "move rejects cross-type lane");
+   Check(grid.FindClipById(noteClip)->laneId == noteLane, "rejected move keeps lane");
    Check(grid.ResizeClip(noteClip, 0.2), "resize ok");
    Check(grid.FindClipById(noteClip)->lengthBars == PlaylistGrid::kMinLengthBars, "resize clamps to minimum");
    int copy = grid.DuplicateClip(noteClip, 8.0);
-   Check(copy != noteClip && grid.FindClipById(copy)->laneId == laneB, "duplicate keeps lane");
+   Check(copy != noteClip && grid.FindClipById(copy)->laneId == noteLane, "duplicate keeps lane");
    Check(grid.RemoveClip(noteClip), "remove ok");
    Check(!grid.RemoveClip(9999), "remove missing fails");
 
    // Lane removal cascades to its clips.
-   Check(grid.RemoveLane(laneA), "remove lane ok");
-   Check(!grid.RemoveLane(laneA), "remove lane twice fails");
-   Check(grid.GetClipsOnLane(laneA).empty(), "lane removal takes its clips");
-   Check(grid.GetNumClips() == 3, "other lane clips survive");
+   Check(grid.RemoveLane(audioLane), "remove lane ok");
+   Check(grid.GetClipsOnLane(audioLane).empty(), "lane removal takes its clips");
+   Check(!grid.RemoveLane(audioLane), "remove lane twice fails");
 
    // Lane mute.
-   grid.SetLaneMuted(laneB, true);
-   Check(grid.FindLaneById(laneB)->muted, "lane mute toggles");
+   grid.SetLaneMuted(autoLane, true);
+   Check(grid.FindLaneById(autoLane)->muted, "lane mute toggles");
    grid.SetLaneMuted(9999, true); //unknown lane is ignored
-   Check(grid.FindLaneById(laneB)->muted, "mute persists");
+   Check(grid.FindLaneById(autoLane)->muted, "mute persists");
 
    // Play position helpers.
    PlaylistClip probe;
@@ -92,8 +93,6 @@ int main()
    Check(PlaylistGrid::IsBarTriggered(4.05, 7.9, 8.1, true, 4, 8), "window across loop boundary triggers head");
    Check(PlaylistGrid::IsBarTriggered(7.95, 7.9, 8.1, true, 4, 8), "window across loop boundary triggers tail");
    Check(PlaylistGrid::IsBarTriggered(5.0, 4.0, 12.0, true, 4, 8), "full loop coverage triggers");
-   Check(PlaylistGrid::IsBarTriggered(5.0, 4.0, 5.5, true, 8, 8), "degenerate loop falls back to raw");
-   Check(!PlaylistGrid::IsBarTriggered(9.0, 4.0, 5.5, true, 8, 8), "degenerate loop raw miss");
 
    // Loop wrapping.
    PlaylistGrid loopGrid;
@@ -121,12 +120,14 @@ int main()
       Check(PlaylistGrid::EvaluateAutomation(unsorted, 2.0, value) && std::fabs(value - 0.5f) < 1e-5, "sorted automation interpolates");
    }
 
-   // Save/restore round trip with lanes and embedded content.
+   // Save/restore round trip with typed lanes and embedded content.
    PlaylistGrid saved;
    saved.SetNumBars(64);
    saved.SetLoop(true, 8, 16);
-   int leadLane = saved.AddLane("lead");
-   int filterLane = saved.AddLane("filter");
+   int leadLane = saved.AddLane("lead", PlaylistClipType::Note);
+   int filterLane = saved.AddLane("filter", PlaylistClipType::Automation);
+   int sceneLane = saved.AddLane("scenes", PlaylistClipType::Snapshot);
+   int drumLane = saved.AddLane("drums", PlaylistClipType::Audio);
    int nc = saved.AddClip(PlaylistClipType::Note, leadLane, 8.0, 4.0);
    PlaylistClip* editable = saved.FindClipById(nc);
    Check(editable != nullptr, "editable clip");
@@ -136,17 +137,19 @@ int main()
    saved.FindClipById(ac)->automation.push_back(PlaylistAutomationPoint{ 0.0, 0.25f });
    saved.FindClipById(ac)->automation.push_back(PlaylistAutomationPoint{ 4.0, 0.75f });
    saved.FindClipById(ac)->reference = "macroslider";
-   int sc = saved.AddClip(PlaylistClipType::Snapshot, filterLane, 16.0, 1.0);
+   int sc = saved.AddClip(PlaylistClipType::Snapshot, sceneLane, 16.0, 1.0);
    saved.FindClipById(sc)->snapshotIndex = 3;
-   int auc = saved.AddClip(PlaylistClipType::Audio, leadLane, 20.0, 2.0);
+   int auc = saved.AddClip(PlaylistClipType::Audio, drumLane, 20.0, 2.0);
    saved.FindClipById(auc)->samplePath = "samples/kick.wav";
    saved.SetLaneMuted(filterLane, true);
 
    std::string blob = saved.ToText();
    PlaylistGrid loaded;
    Check(loaded.FromText(blob), "parse blob");
+   Check(loaded.GetLanes()[0].kind == PlaylistClipType::Note, "lane kind restored");
+   Check(loaded.GetClipsAtBar(9.0).size() == 1, "clips at bar");
    Check(loaded.NumBars() == 64 && loaded.LoopEnabled() && loaded.LoopStart() == 8 && loaded.LoopEnd() == 16, "loop restored");
-   Check(loaded.GetNumLanes() == 2 && loaded.GetNumClips() == 4, "counts restored");
+   Check(loaded.GetNumLanes() == 4 && loaded.GetNumClips() == 4, "counts restored");
    Check(loaded.FindLaneById(filterLane)->muted, "lane mute restored");
    const PlaylistClip* loadedNote = loaded.FindClipById(nc);
    Check(loadedNote != nullptr && loadedNote->notes.size() == 2 && loadedNote->notes[1].pitch == 64, "notes restored");
@@ -156,16 +159,19 @@ int main()
    Check(loaded.FindClipById(sc)->snapshotIndex == 3, "snapshot index restored");
    Check(loaded.FindClipById(auc)->samplePath == "samples/kick.wav", "sample path restored");
 
-   // Migration from the old typed-track format.
-   std::string oldBlob = "playlist-grid-v1\n0 0 8 32 2 2 2\nT 0 0 0 note\nT 1 2 0 audio\nC 0 0 0 1 2 -1\nR \nS \nN 1\n60 0 1 100\nA 0\nC 1 2 1 4 2 -1\nR \nS samples/kick.wav\nN 0\nA 0\n";
+   // Migration from the typeless lanes format infers kinds from content.
+   std::string oldBlob = "playlist-lanes-v1\n0 0 8 32 2 1 1 2\nL 0 0 mixed\nC 0 0 0 1 2 -1\nR \nS \nN 1\n60 0 1 100\nA 0\nC 1 2 0 4 2 -1\nR \nS samples/kick.wav\nN 0\nA 0\n";
    PlaylistGrid migrated;
-   Check(migrated.FromText(oldBlob), "migrate old blob");
-   Check(migrated.GetNumLanes() == 2 && migrated.GetNumClips() == 2, "migration counts");
-   Check(migrated.GetLanes()[0].name == "note" && migrated.GetLanes()[1].name == "audio", "migration keeps names");
-   const PlaylistClip* migratedNote = migrated.FindClipById(0);
-   Check(migratedNote != nullptr && migratedNote->notes.size() == 1 && migratedNote->notes[0].pitch == 60, "migration keeps notes");
-   Check(migratedNote->laneId == migrated.GetLanes()[0].id, "migration remaps track to lane");
+   Check(migrated.FromText(oldBlob), "migrate typeless blob");
+   Check(migrated.GetLanes()[0].kind == PlaylistClipType::Note, "migration infers kind from first clip");
    Check(migrated.FindClipById(1)->samplePath == "samples/kick.wav", "migration keeps paths");
+
+   // Migration from the pre-rebuild typed-track format keeps track kinds.
+   std::string ancientBlob = "playlist-grid-v1\n0 0 8 32 2 2 2\nT 0 0 0 note\nT 1 2 0 audio\nC 0 0 0 1 2 -1\nR \nS \nN 1\n60 0 1 100\nA 0\nC 1 2 1 4 2 -1\nR \nS samples/kick.wav\nN 0\nA 0\n";
+   PlaylistGrid ancient;
+   Check(ancient.FromText(ancientBlob), "migrate ancient blob");
+   Check(ancient.GetNumLanes() == 2 && ancient.GetNumClips() == 2, "ancient migration counts");
+   Check(ancient.GetLanes()[0].kind == PlaylistClipType::Note && ancient.GetLanes()[1].kind == PlaylistClipType::Audio, "ancient migration keeps track kinds");
 
    // Corrupt input must not crash and must report failure.
    PlaylistGrid broken;

@@ -99,6 +99,7 @@ struct PlaylistLane
 {
    int id{ 0 };
    std::string name;
+   PlaylistClipType kind{ PlaylistClipType::Note };
    bool muted{ false };
 };
 
@@ -214,11 +215,12 @@ public:
 
    void SetNumBars(int numBars) { mNumBars = std::max(4, std::min(numBars, (int)kMaxBars)); }
 
-   int AddLane(const std::string& name)
+   int AddLane(const std::string& name, PlaylistClipType kind = PlaylistClipType::Note)
    {
       PlaylistLane lane;
       lane.id = mNextLaneId++;
       lane.name = name;
+      lane.kind = kind;
       mLanes.push_back(lane);
       return lane.id;
    }
@@ -269,11 +271,12 @@ public:
       return -1;
    }
 
-   // Returns the new clip id, or -1 on invalid input. Overlapping clips
-   // on the same lane are allowed; overlapping clips merge at playback.
+   // Clips can only live on a lane of the same kind. Overlapping clips
+   // on the same lane are allowed; they merge at playback.
    int AddClip(PlaylistClipType type, int laneId, double startBar, double lengthBars, double gridBars = 1.0)
    {
-      if (FindLaneConst(laneId) == mLanes.end() || lengthBars <= 0)
+      auto laneIt = FindLaneConst(laneId);
+      if (laneIt == mLanes.end() || laneIt->kind != type || lengthBars <= 0)
          return -1;
       PlaylistClip clip;
       clip.id = mNextClipId++;
@@ -301,8 +304,12 @@ public:
       auto it = FindClip(clipId);
       if (it == mClips.end())
          return false;
-      if (newLaneId >= 0 && FindLaneConst(newLaneId) == mLanes.end())
-         return false;
+      if (newLaneId >= 0)
+      {
+         auto laneIt = FindLaneConst(newLaneId);
+         if (laneIt == mLanes.end() || laneIt->kind != it->type)
+            return false;
+      }
       it->startBar = SnapBar(newStartBar, gridBars);
       if (newLaneId >= 0)
          it->laneId = newLaneId;
@@ -377,11 +384,11 @@ public:
    std::string ToText() const
    {
       std::ostringstream out;
-      out << "playlist-lanes-v1\n";
+      out << "playlist-lanes-v2\n";
       out << (mLoopEnabled ? 1 : 0) << ' ' << mLoopStart << ' ' << mLoopEnd << ' ' << mNumBars << ' ' << mNextClipId << ' ' << mNextLaneId << ' ' << mLanes.size() << ' ' << mClips.size() << '\n';
       for (const auto& lane : mLanes)
       {
-         out << "L " << lane.id << ' ' << (lane.muted ? 1 : 0) << ' ' << lane.name << '\n';
+         out << "L " << lane.id << ' ' << (lane.muted ? 1 : 0) << ' ' << PlaylistClipTypeToInt(lane.kind) << ' ' << lane.name << '\n';
       }
       for (const auto& clip : mClips)
       {
@@ -406,8 +413,9 @@ public:
          return false;
       if (header == "playlist-grid-v1")
          return MigrateFromTracks(in);
-      if (header != "playlist-lanes-v1")
+      if (header != "playlist-lanes-v2" && header != "playlist-lanes-v1")
          return false;
+      bool hasKinds = (header == "playlist-lanes-v2");
       size_t laneCount = 0, clipCount = 0;
       int loopFlag = 0;
       if (!(in >> loopFlag >> mLoopStart >> mLoopEnd >> mNumBars >> mNextClipId >> mNextLaneId >> laneCount >> clipCount))
@@ -423,22 +431,53 @@ public:
             return false;
          std::istringstream row(line);
          char tag = 0;
-         int id = 0, muted = 0;
+         int id = 0, muted = 0, kind = 0;
          std::string name;
-         if (!(row >> tag >> id >> muted) || tag != 'L')
-            return false;
+         if (hasKinds)
+         {
+            if (!(row >> tag >> id >> muted >> kind) || tag != 'L')
+               return false;
+         }
+         else
+         {
+            if (!(row >> tag >> id >> muted) || tag != 'L')
+               return false;
+         }
          std::getline(row, name);
          if (!name.empty() && name[0] == ' ')
             name.erase(0, 1);
          PlaylistLane lane;
          lane.id = id;
          lane.muted = (muted != 0);
+         lane.kind = hasKinds ? PlaylistClipTypeFromInt(kind) : PlaylistClipType::Note;
          lane.name = name;
          if (lane.id >= mNextLaneId)
             mNextLaneId = lane.id + 1;
          mLanes.push_back(lane);
       }
-      return ReadClips(in, clipCount);
+      if (!ReadClips(in, clipCount))
+         return false;
+      if (!hasKinds)
+         ConformLaneTypes();
+      return true;
+   }
+
+   // Assigns each lane the kind of its first clip (grandfathering any
+   // mixed content, which keeps playing). Used when loading blobs that
+   // predate lane kinds.
+   void ConformLaneTypes()
+   {
+      for (auto& lane : mLanes)
+      {
+         for (const auto& clip : mClips)
+         {
+            if (clip.laneId == lane.id)
+            {
+               lane.kind = clip.type;
+               break;
+            }
+         }
+      }
    }
 
 private:
@@ -526,6 +565,7 @@ private:
          PlaylistLane lane;
          lane.id = mNextLaneId++;
          lane.muted = (muted != 0);
+         lane.kind = PlaylistClipTypeFromInt(kind);
          lane.name = name;
          trackToLane[index] = lane.id;
          mLanes.push_back(lane);
