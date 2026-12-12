@@ -46,7 +46,7 @@
 #include <cmath>
 
 static const float kTimelineMargin = 6;
-static const float kLaneHeight = 30;
+static const float kLaneHeight = 44; //room for three touch-friendly cable nubs per lane
 static const float kLaneGap = 4;
 static const float kResizeZone = 10; //touch-friendly edge handle width
 static const float kLabelWidth = 60; //tap zone that toggles lane mute
@@ -829,6 +829,34 @@ void Playlist::LayoutControls()
       y += 17;
       mLoopEndSlider->SetPosition(3, y);
       y += 17;
+   }
+
+   // Lane output nubs sit at the right edge of their lane so each lane's
+   // note/automation/audio outputs stay distinguishable and grabbable.
+   // (With default automatic positioning they would all pile up at the
+   // module's bottom edge and overlap.) Top to bottom: note, automation,
+   // audio.
+   for (size_t order = 0; order < mGrid.GetLanes().size(); ++order)
+   {
+      float rowTop = TimelineTop() + order * (kLaneHeight + kLaneGap);
+      auto noteIt = mLaneNoteCables.find(mGrid.GetLanes()[order].id);
+      if (noteIt != mLaneNoteCables.end() && noteIt->second != nullptr)
+      {
+         noteIt->second->GetPatchCableSource()->SetManualPosition((int)mWidth - 6, (int)(rowTop + 10));
+         noteIt->second->GetPatchCableSource()->SetOverrideCableDir(ofVec2f(1, 0), PatchCableSource::Side::kRight);
+      }
+      auto autoIt = mLaneCables.find(mGrid.GetLanes()[order].id);
+      if (autoIt != mLaneCables.end() && autoIt->second != nullptr)
+      {
+         autoIt->second->SetManualPosition((int)mWidth - 6, (int)(rowTop + 22));
+         autoIt->second->SetOverrideCableDir(ofVec2f(1, 0), PatchCableSource::Side::kRight);
+      }
+      auto audioIt = mLaneAudioCables.find(mGrid.GetLanes()[order].id);
+      if (audioIt != mLaneAudioCables.end() && audioIt->second != nullptr)
+      {
+         audioIt->second->SetManualPosition((int)mWidth - 6, (int)(rowTop + 34));
+         audioIt->second->SetOverrideCableDir(ofVec2f(1, 0), PatchCableSource::Side::kRight);
+      }
    }
 }
 
