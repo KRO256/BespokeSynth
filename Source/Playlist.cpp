@@ -478,6 +478,20 @@ void Playlist::Process(double time)
    double msPerBar = TheTransport->MsPerBar();
    if (!(msPerBar > 0))
       return;
+
+   // Jump detection runs once for the whole block (all lanes share the
+   // transport timeline), before any per-lane work below.
+   double blockAmount = gBufferSize * gInvSampleRateMs / msPerBar;
+   double blockPreStart = TheTransport->GetMeasureTime(time) - blockAmount;
+   if (blockPreStart < mLastAudioPreStart - 1e-6 || blockPreStart > mLastAudioPreStart + blockAmount * 1.5 + 1e-6)
+   {
+      // Transport jumped (reset, loop wrap, scrub): stop everything so
+      // clips re-arm from their new positions below.
+      for (auto& entry : mAudioSamples)
+         entry.second->Reset();
+   }
+   mLastAudioPreStart = blockPreStart;
+
    double beatsPerBar = BeatsPerBar();
    double tempo = TheTransport->GetTempo();
    double secPerBeat = 60.0 / std::max(1.0, tempo);
@@ -498,16 +512,6 @@ void Playlist::Process(double time)
       double amount = bufferSize * gInvSampleRateMs / msPerBar;
       double postEnd = TheTransport->GetMeasureTime(time);
       double preStart = postEnd - amount;
-
-      if (preStart < mLastAudioPreStart - 1e-6 || preStart > mLastAudioPreStart + amount * 1.5 + 1e-6)
-      {
-         // Transport jumped (reset, loop wrap, scrub): stop everything so
-         // clips re-arm from their new positions below.
-         for (auto& entry : mAudioSamples)
-            entry.second->Reset();
-      }
-      mLastAudioPreStart = preStart;
-
       double blockStartMs = time - bufferSize * gInvSampleRateMs;
       int targetChans = target->GetBuffer()->NumActiveChannels();
       bool wroteViz = false;
@@ -1926,8 +1930,8 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
          dummy.LoadState(in);
       PatchCableSource::sIsLoadingModulePreset = wasLoadingPreset;
    }
-   // rev 0/1 saves predate explicit cables: the base class already
-   // restored the note output above, other cables stay unpatched.
+   // rev 0/1 saves predate explicit cables: the base class assigns the old
+   // shared note output to the first lane's note cable; others stay unpatched.
    ClearAudioSamples();
    mLaneKind = PlaylistClipType::Note;
    mLaneKindButton->SetLabel("lane:note");
