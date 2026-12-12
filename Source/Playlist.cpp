@@ -19,11 +19,15 @@
 //  Playlist.cpp
 //  Bespoke
 //
-//  Stage 3: note clips. Embedded notes are created/edited in the inline
-//  piano-roll editor and played through the note output. Reference clips
-//  connect a patch cable from a source (e.g. notecanvas) and capture its
-//  notes live; the source name is remembered and a warning is shown if
-//  the source module is missing.
+//  FL-studio-style clip timeline. Lanes are untyped: any clip kind can be
+//  freely placed on any lane, and overlapping clips merge at playback.
+//  The timeline view edits arrangement; the editor view edits the
+//  selected clip's content. All editing works with tap and drag only:
+//  no right-click, hover, or keyboard shortcuts are required.
+//
+//  NOTE: overrides of OnClicked/MouseMoved/MouseReleased must call the
+//  IDrawableModule base implementations first, otherwise buttons,
+//  checkboxes, and sliders stop working (the base dispatches to them).
 //
 
 #include "Playlist.h"
@@ -42,45 +46,13 @@
 #include <cmath>
 
 static const float kTimelineMargin = 6;
-static const float kTrackHeight = 30;
-static const float kTrackGap = 4;
+static const float kLaneHeight = 30;
+static const float kLaneGap = 4;
 static const float kResizeZone = 10; //touch-friendly edge handle width
-static const float kLabelWidth = 60; //tap zone that toggles track mute
-static const int kDefaultNumTracks = 4;
+static const float kLabelWidth = 60; //tap zone that toggles lane mute
 static const int kEditorRows = 12;
 static const float kEditorCellH = 12;
-
-static PlaylistClipType DefaultTrackKind(int trackIndex)
-{
-   switch (trackIndex % kDefaultNumTracks)
-   {
-      case 1:
-         return PlaylistClipType::Automation;
-      case 2:
-         return PlaylistClipType::Snapshot;
-      case 3:
-         return PlaylistClipType::Audio;
-      case 0:
-      default:
-         return PlaylistClipType::Note;
-   }
-}
-
-static const char* ClipTypeName(PlaylistClipType type)
-{
-   switch (type)
-   {
-      case PlaylistClipType::Snapshot:
-         return "snapshot";
-      case PlaylistClipType::Audio:
-         return "audio";
-      case PlaylistClipType::Automation:
-         return "auto";
-      case PlaylistClipType::Note:
-      default:
-         return "note";
-   }
-}
+static const int kDefaultNumLanes = 4;
 
 static ModuleCategory ClipTypeCategory(PlaylistClipType type)
 {
@@ -102,10 +74,6 @@ Playlist::Playlist()
 : IDrawableModule(400, 0)
 {
    mGrid.SetNumBars(mNumBars);
-   // Fresh modules start with one track per clip kind. Saved modules
-   // overwrite the grid from their blob in LoadState.
-   for (int i = 0; i < kDefaultNumTracks; ++i)
-      mGrid.AddTrack(DefaultTrackKind(i), ClipTypeName(DefaultTrackKind(i)));
 }
 
 Playlist::~Playlist()
@@ -130,41 +98,55 @@ void Playlist::CreateUIControls()
 {
    IDrawableModule::CreateUIControls();
 
-   // Explicit cable order, stable across save revisions:
-   // index 0 is always the note output, followed by one UIControl
-   // output per automation track (audio is appended in a later stage).
+   // Explicit cable order for save stability: index 0 is always the note
+   // output. Lane and audio cables are appended after it; the audio cable
+   // is located by pointer search, so physical order after index 0 is free.
    mNoteCable = new PatchCableSource(this, kConnectionType_Note);
    AddPatchCableSource(mNoteCable);
+
    mPositionSlider = new FloatSlider(this, "position", 3, 3, mWidth - 6, 15, &mPlayheadBar, 0, mNumBars);
-   mResetButton = new ClickButton(this, "reset", 3, 20);
-   mLoopCheckbox = new Checkbox(this, "loop", -1, -1, &mLoopEnabled);
+   mKindButton = new ClickButton(this, "kind:note", 3, 20);
    mDeleteButton = new ClickButton(this, "del", -1, -1);
    mDuplicateButton = new ClickButton(this, "dup", -1, -1);
+   mEditButton = new ClickButton(this, "edit", -1, -1);
+   mBackButton = new ClickButton(this, "back", 3, 20);
+   mResetButton = new ClickButton(this, "reset", 3, 37);
+   mLaneAddButton = new ClickButton(this, "lane+", -1, -1);
+   mLaneRemoveButton = new ClickButton(this, "lane-", -1, -1);
+   mLoopCheckbox = new Checkbox(this, "loop", -1, -1, &mLoopEnabled);
    mLinkButton = new ClickButton(this, "link", -1, -1);
    mCaptureCheckbox = new Checkbox(this, "rec", -1, -1, &mCaptureArmed);
    mOctDownButton = new ClickButton(this, "oct-", -1, -1);
    mOctUpButton = new ClickButton(this, "oct+", -1, -1);
    mLoopStartSlider = new IntSlider(this, "loop start", -1, -1, mWidth - 6, 15, &mLoopStart, 0, mNumBars);
    mLoopEndSlider = new IntSlider(this, "loop end", -1, -1, mWidth - 6, 15, &mLoopEnd, 0, mNumBars);
-
    mSnapshotIndexSlider = new IntSlider(this, "snap idx", -1, -1, mWidth - 6, 15, &mSnapshotIndexEdit, 0, 31);
    mLearnSlider = new FloatSlider(this, "learn", -1, -1, 120, 15, &mLearnValue, 0, 1);
    mLoadAudioButton = new ClickButton(this, "load", -1, -1);
 
-   mLoopCheckbox->PositionTo(mResetButton, kAnchor_Right_Padded);
-   mDeleteButton->PositionTo(mLoopCheckbox, kAnchor_Right_Padded);
+   mDeleteButton->PositionTo(mKindButton, kAnchor_Right_Padded);
    mDuplicateButton->PositionTo(mDeleteButton, kAnchor_Right_Padded);
-   mLinkButton->PositionTo(mDuplicateButton, kAnchor_Right_Padded);
+   mEditButton->PositionTo(mDuplicateButton, kAnchor_Right_Padded);
+
+   mLaneAddButton->PositionTo(mResetButton, kAnchor_Right_Padded);
+   mLaneRemoveButton->PositionTo(mLaneAddButton, kAnchor_Right_Padded);
+   mLoopCheckbox->PositionTo(mLaneRemoveButton, kAnchor_Right_Padded);
+
+   mBackButton->PositionTo(mDeleteButton, kAnchor_Right);
+   mLinkButton->PositionTo(mBackButton, kAnchor_Right_Padded);
    mCaptureCheckbox->PositionTo(mLinkButton, kAnchor_Right_Padded);
    mOctDownButton->PositionTo(mCaptureCheckbox, kAnchor_Right_Padded);
    mOctUpButton->PositionTo(mOctDownButton, kAnchor_Right_Padded);
 
-   SyncAutomationCables();
-
-   // The audio cable is always last so note output stays at index 0
-   // across save revisions.
    mAudioCable = new PatchCableSource(this, kConnectionType_Audio);
    AddPatchCableSource(mAudioCable);
+
+   // Fresh modules start with a few empty lanes. Saved modules overwrite
+   // the grid from their blob in LoadState.
+   for (int i = 0; i < kDefaultNumLanes; ++i)
+      mGrid.AddLane("lane " + ofToString(i + 1));
+   SyncLaneCables();
+   SetView(View::Timeline);
 }
 
 void Playlist::Init()
@@ -226,7 +208,8 @@ void Playlist::ScheduleNoteClips(double windowStart, double windowEnd)
    {
       if (clip.type != PlaylistClipType::Note)
          continue;
-      if (clip.trackIndex >= 0 && clip.trackIndex < (int)mGrid.GetTracks().size() && mGrid.GetTracks()[clip.trackIndex].muted)
+      const PlaylistLane* lane = mGrid.FindLaneById(clip.laneId);
+      if (lane != nullptr && lane->muted)
          continue;
       for (const auto& note : clip.notes)
       {
@@ -268,169 +251,20 @@ void Playlist::FlushPendingOffs(double time)
    mPendingOffs.clear();
 }
 
-void Playlist::Poll()
-{
-   DrainCaptureQueue();
-   CaptureAutomation();
-   EnsureAudioLoaded();
-   SyncSnapshotEditor();
-   if (mEnabled)
-      TriggerSnapshotClips();
-   else
-      mFirstPollDone = false;
-}
-
-void Playlist::Process(double time)
-{
-   IAudioReceiver* target = GetTarget(AudioCableIndex());
-   if (!mEnabled || target == nullptr)
-      return;
-
-   int bufferSize = target->GetBuffer()->BufferSize();
-   double msPerBar = TheTransport->MsPerBar();
-   if (!(msPerBar > 0) || bufferSize <= 0)
-      return;
-   double amount = bufferSize * gInvSampleRateMs / msPerBar;
-   double postEnd = TheTransport->GetMeasureTime(time);
-   double preStart = postEnd - amount;
-
-   if (preStart < mLastAudioPreStart - 1e-6 || preStart > mLastAudioPreStart + amount * 1.5 + 1e-6)
-   {
-      // Transport jumped (reset, loop wrap, scrub): stop everything so
-      // clips re-arm from their new positions below.
-      for (auto& entry : mAudioSamples)
-         entry.second->Reset();
-   }
-   mLastAudioPreStart = preStart;
-
-   double beatsPerBar = BeatsPerBar();
-   double tempo = TheTransport->GetTempo();
-   double secPerBeat = 60.0 / std::max(1.0, tempo);
-   double blockStartMs = time - bufferSize * gInvSampleRateMs;
-   int targetChans = target->GetBuffer()->NumActiveChannels();
-
-   bool wroteViz = false;
-
-   for (const auto& clip : mGrid.GetClips())
-   {
-      if (clip.type != PlaylistClipType::Audio)
-         continue;
-      if (clip.trackIndex >= 0 && clip.trackIndex < (int)mGrid.GetTracks().size() && mGrid.GetTracks()[clip.trackIndex].muted)
-         continue;
-      auto it = mAudioSamples.find(clip.id);
-      if (it == mAudioSamples.end() || it->second == nullptr)
-         continue;
-      Sample* sample = it->second;
-
-      double clipStart = clip.startBar;
-      double clipEnd = clip.startBar + clip.lengthBars;
-      if (preStart >= clipEnd || preStart + amount <= clipStart)
-      {
-         if (sample->IsPlaying())
-            sample->Reset();
-         continue;
-      }
-
-      double startSampleIdx = (clipStart - preStart) / amount * bufferSize;
-      bool startsInBlock = startSampleIdx >= 0 && startSampleIdx < bufferSize;
-      if (startsInBlock || !sample->IsPlaying())
-      {
-         double offsetBeats = std::max(0.0, preStart - clipStart) * beatsPerBar;
-         double offsetSamples = offsetBeats * secPerBeat * sample->GetOriginalSampleRate();
-         double stopSamples = clip.lengthBars * beatsPerBar * secPerBeat * sample->GetOriginalSampleRate();
-         double eventMs = blockStartMs + std::max(0.0, startSampleIdx) * gInvSampleRateMs;
-         sample->Play(eventMs, 1.0f, (int)offsetSamples, (int)stopSamples);
-      }
-
-      gWorkChannelBuffer.SetNumActiveChannels(2);
-      if (!sample->ConsumeData(time, &gWorkChannelBuffer, bufferSize, true))
-         continue;
-      for (int ch = 0; ch < 2; ++ch)
-      {
-         int targetCh = std::min(ch, std::max(0, targetChans - 1));
-         Add(target->GetBuffer()->GetChannel(targetCh), gWorkChannelBuffer.GetChannel(ch), bufferSize);
-         if (!wroteViz)
-            GetVizBuffer()->WriteChunk(gWorkChannelBuffer.GetChannel(ch), bufferSize, ch);
-      }
-      wroteViz = true;
-   }
-}
-
-bool Playlist::IsSnapshotClipSelected() const
-{
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   return clip != nullptr && clip->type == PlaylistClipType::Snapshot;
-}
-
-bool Playlist::IsAutomationClipSelected() const
-{
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   return clip != nullptr && clip->type == PlaylistClipType::Automation;
-}
-
-bool Playlist::IsAudioClipSelected() const
-{
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   return clip != nullptr && clip->type == PlaylistClipType::Audio;
-}
-
-int Playlist::CountAutomationTracks() const
-{
-   int count = 0;
-   for (const auto& track : mGrid.GetTracks())
-   {
-      if (track.kind == PlaylistClipType::Automation)
-         ++count;
-   }
-   return count;
-}
-
-int Playlist::AutomationTrackGridIndex(int automationTrack) const
-{
-   int seen = 0;
-   for (const auto& track : mGrid.GetTracks())
-   {
-      if (track.kind == PlaylistClipType::Automation)
-      {
-         if (seen == automationTrack)
-            return track.index;
-         ++seen;
-      }
-   }
-   return -1;
-}
-
-void Playlist::SyncAutomationCables()
-{
-   // Keep the audio cable last: detach it while appending, then reattach.
-   if (mAudioCable != nullptr)
-      RemovePatchCableSource(mAudioCable);
-   int needed = CountAutomationTracks();
-   while ((int)mAutomationCables.size() < needed)
-   {
-      PatchCableSource* cable = new PatchCableSource(this, kConnectionType_UIControl);
-      cable->SetAllowMultipleTargets(true);
-      AddPatchCableSource(cable);
-      mAutomationCables.push_back(cable);
-   }
-   if (mAudioCable != nullptr)
-      AddPatchCableSource(mAudioCable);
-}
-
 void Playlist::OutputAutomation(double bar, double time)
 {
    double beatsPerBar = BeatsPerBar();
-   for (size_t t = 0; t < mAutomationCables.size(); ++t)
+   for (size_t t = 0; t < mLaneCables.size(); ++t)
    {
-      int gridTrack = AutomationTrackGridIndex((int)t);
-      if (gridTrack < 0)
+      if (t >= mGrid.GetLanes().size())
          continue;
-      if (gridTrack < (int)mGrid.GetTracks().size() && mGrid.GetTracks()[gridTrack].muted)
+      const PlaylistLane& lane = mGrid.GetLanes()[t];
+      if (lane.muted)
          continue;
       const PlaylistClip* active = nullptr;
       for (const auto& clip : mGrid.GetClips())
       {
-         if (clip.type == PlaylistClipType::Automation && clip.trackIndex == gridTrack && clip.ContainsBar(bar))
+         if (clip.type == PlaylistClipType::Automation && clip.laneId == lane.id && clip.ContainsBar(bar))
             active = &clip; //last match wins
       }
       if (active == nullptr)
@@ -438,7 +272,7 @@ void Playlist::OutputAutomation(double bar, double time)
       float value = 0;
       if (!PlaylistGrid::EvaluateAutomation(*active, (bar - active->startBar) * beatsPerBar, value))
          continue;
-      for (auto* cable : mAutomationCables[t]->GetPatchCables())
+      for (auto* cable : mLaneCables[t]->GetPatchCables())
       {
          IUIControl* target = dynamic_cast<IUIControl*>(cable->GetTarget());
          if (target == nullptr)
@@ -451,57 +285,18 @@ void Playlist::OutputAutomation(double bar, double time)
    }
 }
 
-void Playlist::SyncSnapshotEditor()
+void Playlist::Poll()
 {
-   if (mSelectedClipId == mSnapshotSyncClipId)
-      return;
-   mSnapshotSyncClipId = mSelectedClipId;
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   if (clip != nullptr && clip->type == PlaylistClipType::Snapshot)
-      mSnapshotIndexEdit = clip->snapshotIndex;
-}
-
-void Playlist::TriggerSnapshotClips()
-{
-   double now = TheTransport->GetMeasureTime(gTime);
-   if (!mFirstPollDone)
-   {
-      mLastPollBar = now;
-      mFirstPollDone = true;
-      return;
-   }
-   if (now < mLastPollBar - 1e-6)
-   {
-      // Backward jump (reset, loop wrap, scrub): fire clips at the landing point.
-      for (const auto& clip : mGrid.GetClips())
-      {
-         if (clip.type == PlaylistClipType::Snapshot && clip.startBar > now - 0.001 && clip.startBar <= now)
-            FireSnapshotClip(clip);
-      }
-   }
+   DrainCaptureQueue();
+   CaptureAutomation();
+   EnsureAudioLoaded();
+   SyncSnapshotEditor();
+   if (mEnabled)
+      TriggerSnapshotClips();
    else
-   {
-      for (const auto& clip : mGrid.GetClips())
-      {
-         if (clip.type != PlaylistClipType::Snapshot)
-            continue;
-         if (clip.trackIndex >= 0 && clip.trackIndex < (int)mGrid.GetTracks().size() && mGrid.GetTracks()[clip.trackIndex].muted)
-            continue;
-         if (PlaylistGrid::IsBarTriggered(clip.startBar, mLastPollBar, now, mLoopEnabled, mLoopStart, mLoopEnd))
-            FireSnapshotClip(clip);
-      }
-   }
-   mLastPollBar = now;
-}
-
-void Playlist::FireSnapshotClip(const PlaylistClip& clip)
-{
-   if (clip.reference.empty())
-      return;
-   Snapshots* snapshots = dynamic_cast<Snapshots*>(TheSynth->FindModule(clip.reference));
-   if (snapshots == nullptr || !snapshots->HasSnapshot(clip.snapshotIndex))
-      return;
-   snapshots->SetSnapshot(clip.snapshotIndex, gTime);
+      mFirstPollDone = false;
+   if (mView == View::Editor && mGrid.FindClipById(mSelectedClipId) == nullptr)
+      SetView(View::Timeline);
 }
 
 void Playlist::DrainCaptureQueue()
@@ -552,184 +347,12 @@ void Playlist::RecordCapturedNote(const NoteMessage& note)
    }
 }
 
-double Playlist::BeatsPerBar() const
-{
-   return TheTransport->GetTimeSigTop() * 4.0 / std::max(1, TheTransport->GetTimeSigBottom());
-}
-
-bool Playlist::IsNoteClipSelected() const
-{
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   return clip != nullptr && clip->type == PlaylistClipType::Note;
-}
-
-PlaylistClip* Playlist::SelectedClip()
-{
-   return mGrid.FindClipById(mSelectedClipId);
-}
-
-float Playlist::TimelineTop() const
-{
-   return ControlsBottom() + 8;
-}
-
-float Playlist::ControlsBottom() const
-{
-   float bottom = 37;
-   if (IsSnapshotClipSelected())
-      bottom += 17;
-   if (IsAutomationClipSelected())
-      bottom += 17;
-   if (IsAudioClipSelected())
-      bottom += 17;
-   if (mLoopEnabled)
-      bottom += 34;
-   return bottom;
-}
-
-void Playlist::LayoutControls()
-{
-   float y = 37;
-   bool showSnapshot = IsSnapshotClipSelected();
-   mSnapshotIndexSlider->SetShowing(showSnapshot);
-   if (showSnapshot)
-   {
-      mSnapshotIndexSlider->SetPosition(3, y);
-      y += 17;
-   }
-   bool showLearn = IsAutomationClipSelected();
-   mLearnSlider->SetShowing(showLearn);
-   if (showLearn)
-   {
-      mLearnSlider->SetPosition(3, y);
-      y += 17;
-   }
-   bool showLoad = IsAudioClipSelected();
-   mLoadAudioButton->SetShowing(showLoad);
-   if (showLoad)
-   {
-      mLoadAudioButton->SetPosition(3, y);
-      y += 17;
-   }
-   mLoopStartSlider->SetShowing(mLoopEnabled);
-   mLoopEndSlider->SetShowing(mLoopEnabled);
-   if (mLoopEnabled)
-   {
-      mLoopStartSlider->SetPosition(3, y);
-      y += 17;
-      mLoopEndSlider->SetPosition(3, y);
-      y += 17;
-   }
-}
-
-ofRectangle Playlist::TimelineRect()
-{
-   float w, h;
-   GetModuleDimensions(w, h);
-   return ofRectangle(kTimelineMargin, TimelineTop(), w - kTimelineMargin * 2, TimelineHeight());
-}
-
-float Playlist::TimelineHeight() const
-{
-   return mGrid.GetNumTracks() * (kTrackHeight + kTrackGap);
-}
-
-ofRectangle Playlist::ClipRect(const PlaylistClip& clip)
-{
-   ofRectangle timeline = TimelineRect();
-   float pixelsPerBar = timeline.width / mNumBars;
-   float x = timeline.x + (float)clip.startBar * pixelsPerBar;
-   float width = MAX((float)clip.lengthBars * pixelsPerBar, kResizeZone + 4);
-   float y = timeline.y + clip.trackIndex * (kTrackHeight + kTrackGap);
-   return ofRectangle(x, y, width, kTrackHeight);
-}
-
-int Playlist::TrackAt(float y)
-{
-   ofRectangle timeline = TimelineRect();
-   for (int i = 0; i < mGrid.GetNumTracks(); ++i)
-   {
-      float rowTop = timeline.y + i * (kTrackHeight + kTrackGap);
-      if (y >= rowTop && y < rowTop + kTrackHeight)
-         return i;
-   }
-   return -1;
-}
-
-double Playlist::BarAt(float x)
-{
-   ofRectangle timeline = TimelineRect();
-   double bar = (x - timeline.x) / timeline.width * mNumBars;
-   if (bar < 0)
-      bar = 0;
-   if (bar > mNumBars)
-      bar = mNumBars;
-   return bar;
-}
-
-const PlaylistClip* Playlist::ClipAt(float x, float y)
-{
-   for (int i = (int)mGrid.GetClips().size() - 1; i >= 0; --i)
-   {
-      const PlaylistClip& clip = mGrid.GetClips()[i];
-      if (ClipRect(clip).contains(x, y))
-         return &clip;
-   }
-   return nullptr;
-}
-
-float Playlist::EditorTop() const
-{
-   return TimelineTop() + TimelineHeight() + 8;
-}
-
-ofRectangle Playlist::EditorRect()
-{
-   if (!IsNoteClipSelected() && !IsSnapshotClipSelected() && !IsAutomationClipSelected() && !IsAudioClipSelected())
-      return ofRectangle(0, 0, 0, 0);
-   return ofRectangle(kTimelineMargin, EditorTop(), mWidth - kTimelineMargin * 2, kEditorRows * kEditorCellH + 16);
-}
-
-int Playlist::EditorCols() const
-{
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   if (clip == nullptr)
-      return 1;
-   return std::max(1, (int)std::floor(clip->lengthBars * BeatsPerBar() + 0.5));
-}
-
-void Playlist::ToggleEditorNote(int col, int row)
-{
-   PlaylistClip* clip = SelectedClip();
-   if (clip == nullptr || clip->type != PlaylistClipType::Note)
-      return;
-   if (col < 0 || row < 0 || row >= kEditorRows)
-      return;
-   int pitch = (mEditOctave + 1) * 12 + (kEditorRows - 1 - row);
-   if (pitch < 0 || pitch > 127)
-      return;
-   for (size_t i = 0; i < clip->notes.size(); ++i)
-   {
-      if (clip->notes[i].pitch == pitch && std::fabs(clip->notes[i].startBeats - col) < 1e-6)
-      {
-         clip->notes.erase(clip->notes.begin() + i);
-         return;
-      }
-   }
-   PlaylistNoteEvent note;
-   note.pitch = pitch;
-   note.startBeats = col;
-   note.lengthBeats = 1.0;
-   note.velocity = 100;
-   clip->notes.push_back(note);
-}
-
 void Playlist::CaptureAutomation()
 {
-   if (!mCaptureArmed || !IsAutomationClipSelected())
+   if (!mCaptureArmed)
       return;
    PlaylistClip* clip = SelectedClip();
-   if (clip == nullptr)
+   if (clip == nullptr || clip->type != PlaylistClipType::Automation)
       return;
    double beatsPerBar = BeatsPerBar();
    double nowBar = TheTransport->GetMeasureTime(gTime);
@@ -751,6 +374,137 @@ void Playlist::CaptureAutomation()
    captured.value = mLearnValue;
    clip->automation.push_back(captured);
    PlaylistGrid::SortAutomation(*clip);
+}
+
+void Playlist::SyncSnapshotEditor()
+{
+   if (mSelectedClipId == mSnapshotSyncClipId)
+      return;
+   mSnapshotSyncClipId = mSelectedClipId;
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   if (clip != nullptr && clip->type == PlaylistClipType::Snapshot)
+      mSnapshotIndexEdit = clip->snapshotIndex;
+}
+
+void Playlist::TriggerSnapshotClips()
+{
+   double now = TheTransport->GetMeasureTime(gTime);
+   if (!mFirstPollDone)
+   {
+      mLastPollBar = now;
+      mFirstPollDone = true;
+      return;
+   }
+   if (now < mLastPollBar - 1e-6)
+   {
+      // Backward jump (reset, loop wrap, scrub): fire clips at the landing point.
+      for (const auto& clip : mGrid.GetClips())
+      {
+         if (clip.type == PlaylistClipType::Snapshot && clip.startBar > now - 0.001 && clip.startBar <= now)
+            FireSnapshotClip(clip);
+      }
+   }
+   else
+   {
+      for (const auto& clip : mGrid.GetClips())
+      {
+         if (clip.type != PlaylistClipType::Snapshot)
+            continue;
+         const PlaylistLane* lane = mGrid.FindLaneById(clip.laneId);
+         if (lane != nullptr && lane->muted)
+            continue;
+         if (PlaylistGrid::IsBarTriggered(clip.startBar, mLastPollBar, now, mLoopEnabled, mLoopStart, mLoopEnd))
+            FireSnapshotClip(clip);
+      }
+   }
+   mLastPollBar = now;
+}
+
+void Playlist::FireSnapshotClip(const PlaylistClip& clip)
+{
+   if (clip.reference.empty())
+      return;
+   Snapshots* snapshots = dynamic_cast<Snapshots*>(TheSynth->FindModule(clip.reference));
+   if (snapshots == nullptr || !snapshots->HasSnapshot(clip.snapshotIndex))
+      return;
+   snapshots->SetSnapshot(clip.snapshotIndex, gTime);
+}
+
+void Playlist::Process(double time)
+{
+   IAudioReceiver* target = GetTarget(AudioCableIndex());
+   if (!mEnabled || target == nullptr)
+      return;
+
+   int bufferSize = target->GetBuffer()->BufferSize();
+   double msPerBar = TheTransport->MsPerBar();
+   if (!(msPerBar > 0) || bufferSize <= 0)
+      return;
+   double amount = bufferSize * gInvSampleRateMs / msPerBar;
+   double postEnd = TheTransport->GetMeasureTime(time);
+   double preStart = postEnd - amount;
+
+   if (preStart < mLastAudioPreStart - 1e-6 || preStart > mLastAudioPreStart + amount * 1.5 + 1e-6)
+   {
+      // Transport jumped (reset, loop wrap, scrub): stop everything so
+      // clips re-arm from their new positions below.
+      for (auto& entry : mAudioSamples)
+         entry.second->Reset();
+   }
+   mLastAudioPreStart = preStart;
+
+   double beatsPerBar = BeatsPerBar();
+   double tempo = TheTransport->GetTempo();
+   double secPerBeat = 60.0 / std::max(1.0, tempo);
+   double blockStartMs = time - bufferSize * gInvSampleRateMs;
+   int targetChans = target->GetBuffer()->NumActiveChannels();
+
+   bool wroteViz = false;
+
+   for (const auto& clip : mGrid.GetClips())
+   {
+      if (clip.type != PlaylistClipType::Audio)
+         continue;
+      const PlaylistLane* lane = mGrid.FindLaneById(clip.laneId);
+      if (lane != nullptr && lane->muted)
+         continue;
+      auto it = mAudioSamples.find(clip.id);
+      if (it == mAudioSamples.end() || it->second == nullptr)
+         continue;
+      Sample* sample = it->second;
+
+      double clipStart = clip.startBar;
+      double clipEnd = clip.startBar + clip.lengthBars;
+      if (preStart >= clipEnd || preStart + amount <= clipStart)
+      {
+         if (sample->IsPlaying())
+            sample->Reset();
+         continue;
+      }
+
+      double startSampleIdx = (clipStart - preStart) / amount * bufferSize;
+      bool startsInBlock = startSampleIdx >= 0 && startSampleIdx < bufferSize;
+      if (startsInBlock || !sample->IsPlaying())
+      {
+         double offsetBeats = std::max(0.0, preStart - clipStart) * beatsPerBar;
+         double offsetSamples = offsetBeats * secPerBeat * sample->GetOriginalSampleRate();
+         double stopSamples = clip.lengthBars * beatsPerBar * secPerBeat * sample->GetOriginalSampleRate();
+         double eventMs = blockStartMs + std::max(0.0, startSampleIdx) * gInvSampleRateMs;
+         sample->Play(eventMs, 1.0f, (int)offsetSamples, (int)stopSamples);
+      }
+
+      gWorkChannelBuffer.SetNumActiveChannels(2);
+      if (!sample->ConsumeData(time, &gWorkChannelBuffer, bufferSize, true))
+         continue;
+      for (int ch = 0; ch < 2; ++ch)
+      {
+         int targetCh = std::min(ch, std::max(0, targetChans - 1));
+         Add(target->GetBuffer()->GetChannel(targetCh), gWorkChannelBuffer.GetChannel(ch), bufferSize);
+         if (!wroteViz)
+            GetVizBuffer()->WriteChunk(gWorkChannelBuffer.GetChannel(ch), bufferSize, ch);
+      }
+      wroteViz = true;
+   }
 }
 
 void Playlist::LoadAudioFileForSelectedClip()
@@ -810,6 +564,349 @@ void Playlist::EnsureAudioLoaded()
       }
    }
 }
+
+double Playlist::BeatsPerBar() const
+{
+   return TheTransport->GetTimeSigTop() * 4.0 / std::max(1, TheTransport->GetTimeSigBottom());
+}
+
+bool Playlist::IsClipSelected() const
+{
+   return mGrid.FindClipById(mSelectedClipId) != nullptr;
+}
+
+bool Playlist::IsNoteClipSelected() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   return clip != nullptr && clip->type == PlaylistClipType::Note;
+}
+
+bool Playlist::IsSnapshotClipSelected() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   return clip != nullptr && clip->type == PlaylistClipType::Snapshot;
+}
+
+bool Playlist::IsAutomationClipSelected() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   return clip != nullptr && clip->type == PlaylistClipType::Automation;
+}
+
+bool Playlist::IsAudioClipSelected() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   return clip != nullptr && clip->type == PlaylistClipType::Audio;
+}
+
+PlaylistClip* Playlist::SelectedClip()
+{
+   return mGrid.FindClipById(mSelectedClipId);
+}
+
+int Playlist::AudioCableIndex()
+{
+   const auto& sources = GetPatchCableSources();
+   for (size_t i = 0; i < sources.size(); ++i)
+   {
+      if (sources[i] == mAudioCable)
+         return (int)i;
+   }
+   return -1;
+}
+
+void Playlist::SyncLaneCables()
+{
+   // Lane cables parallel lane order; the note cable stays at index 0.
+   // Removing a lane deletes its cable (and drops its patches), matching
+   // the lane's clips being deleted too.
+   while ((int)mLaneCables.size() < mGrid.GetNumLanes())
+   {
+      PatchCableSource* cable = new PatchCableSource(this, kConnectionType_UIControl);
+      cable->SetAllowMultipleTargets(true);
+      AddPatchCableSource(cable);
+      mLaneCables.push_back(cable);
+   }
+   while ((int)mLaneCables.size() > mGrid.GetNumLanes())
+   {
+      PatchCableSource* cable = mLaneCables.back();
+      mLaneCables.pop_back();
+      RemovePatchCableSource(cable); //also deletes the cable and its patches
+   }
+}
+
+void Playlist::SetView(View view)
+{
+   mView = view;
+   mDragClipId = -1;
+   mDragMode = DragMode::None;
+}
+
+float Playlist::TimelineTop() const
+{
+   return ControlsBottom() + 8;
+}
+
+float Playlist::ControlsBottom() const
+{
+   if (mView == View::Editor)
+   {
+      float bottom = 37;
+      if (IsSnapshotClipSelected())
+         bottom += 17;
+      if (IsAutomationClipSelected())
+         bottom += 17;
+      if (IsAudioClipSelected())
+         bottom += 17;
+      if (mLoopEnabled)
+         bottom += 34;
+      return bottom;
+   }
+   float bottom = 54; //kind row + lane row
+   if (mLoopEnabled)
+      bottom += 34;
+   return bottom;
+}
+
+void Playlist::LayoutControls()
+{
+   // Timeline view: kind row, then lane row; loop sliders below.
+   bool timeline = (mView == View::Timeline);
+   mKindButton->SetShowing(timeline);
+   mDeleteButton->SetShowing(true);
+   mDuplicateButton->SetShowing(timeline);
+   mEditButton->SetShowing(timeline);
+   mBackButton->SetShowing(!timeline);
+   mResetButton->SetShowing(timeline);
+   mLaneAddButton->SetShowing(timeline);
+   mLaneRemoveButton->SetShowing(timeline);
+   mLoopCheckbox->SetShowing(timeline);
+   // Delete stays at its chained position in both views.
+   if (timeline)
+   {
+      mKindButton->SetPosition(3, 20);
+      mDeleteButton->PositionTo(mKindButton, kAnchor_Right_Padded);
+      mDuplicateButton->PositionTo(mDeleteButton, kAnchor_Right_Padded);
+      mEditButton->PositionTo(mDuplicateButton, kAnchor_Right_Padded);
+      mResetButton->SetPosition(3, 37);
+      mLaneAddButton->PositionTo(mResetButton, kAnchor_Right_Padded);
+      mLaneRemoveButton->PositionTo(mLaneAddButton, kAnchor_Right_Padded);
+      mLoopCheckbox->PositionTo(mLaneRemoveButton, kAnchor_Right_Padded);
+   }
+   else
+   {
+      mBackButton->SetPosition(3, 20);
+      mDeleteButton->PositionTo(mBackButton, kAnchor_Right_Padded);
+      mLinkButton->PositionTo(mDeleteButton, kAnchor_Right_Padded);
+      mCaptureCheckbox->PositionTo(mLinkButton, kAnchor_Right_Padded);
+      mOctDownButton->PositionTo(mCaptureCheckbox, kAnchor_Right_Padded);
+      mOctUpButton->PositionTo(mOctDownButton, kAnchor_Right_Padded);
+   }
+
+   // Editor-only controls live in the dynamic stack below.
+   float y = (mView == View::Timeline) ? 54 : 37;
+   bool showSnapshot = mView == View::Editor && IsSnapshotClipSelected();
+   mSnapshotIndexSlider->SetShowing(showSnapshot);
+   if (showSnapshot)
+   {
+      mSnapshotIndexSlider->SetPosition(3, y);
+      y += 17;
+   }
+   bool showLearn = mView == View::Editor && IsAutomationClipSelected();
+   mLearnSlider->SetShowing(showLearn);
+   if (showLearn)
+   {
+      mLearnSlider->SetPosition(3, y);
+      y += 17;
+   }
+   bool showLoad = mView == View::Editor && IsAudioClipSelected();
+   mLoadAudioButton->SetShowing(showLoad);
+   if (showLoad)
+   {
+      mLoadAudioButton->SetPosition(3, y);
+      y += 17;
+   }
+   mLinkButton->SetShowing(mView == View::Editor);
+   mCaptureCheckbox->SetShowing(mView == View::Editor);
+   mOctDownButton->SetShowing(mView == View::Editor && IsNoteClipSelected());
+   mOctUpButton->SetShowing(mView == View::Editor && IsNoteClipSelected());
+   if (mView == View::Editor)
+   {
+      mLinkButton->SetPosition(60, 20);
+      mCaptureCheckbox->SetPosition(115, 20);
+      mOctDownButton->SetPosition(165, 20);
+      mOctUpButton->PositionTo(mOctDownButton, kAnchor_Right_Padded);
+   }
+   mLoopStartSlider->SetShowing(mLoopEnabled);
+   mLoopEndSlider->SetShowing(mLoopEnabled);
+   if (mLoopEnabled)
+   {
+      mLoopStartSlider->SetPosition(3, y);
+      y += 17;
+      mLoopEndSlider->SetPosition(3, y);
+      y += 17;
+   }
+}
+
+float Playlist::TimelineHeight() const
+{
+   return mGrid.GetNumLanes() * (kLaneHeight + kLaneGap);
+}
+
+ofRectangle Playlist::TimelineRect()
+{
+   float w, h;
+   GetModuleDimensions(w, h);
+   return ofRectangle(kTimelineMargin, TimelineTop(), w - kTimelineMargin * 2, TimelineHeight());
+}
+
+ofRectangle Playlist::ClipRect(const PlaylistClip& clip)
+{
+   ofRectangle timeline = TimelineRect();
+   float pixelsPerBar = timeline.width / mNumBars;
+   float x = timeline.x + (float)clip.startBar * pixelsPerBar;
+   float width = MAX((float)clip.lengthBars * pixelsPerBar, kResizeZone + 4);
+   int order = LaneOrderOf(clip);
+   float y = timeline.y + order * (kLaneHeight + kLaneGap);
+   return ofRectangle(x, y, width, kLaneHeight);
+}
+
+int Playlist::LaneOrderOf(const PlaylistClip& clip) const
+{
+   return std::max(0, mGrid.LaneOrder(clip.laneId));
+}
+
+int Playlist::LaneAt(float y)
+{
+   ofRectangle timeline = TimelineRect();
+   for (int i = 0; i < mGrid.GetNumLanes(); ++i)
+   {
+      float rowTop = timeline.y + i * (kLaneHeight + kLaneGap);
+      if (y >= rowTop && y < rowTop + kLaneHeight)
+         return i;
+   }
+   return -1;
+}
+
+double Playlist::BarAt(float x)
+{
+   ofRectangle timeline = TimelineRect();
+   double bar = (x - timeline.x) / timeline.width * mNumBars;
+   if (bar < 0)
+      bar = 0;
+   if (bar > mNumBars)
+      bar = mNumBars;
+   return bar;
+}
+
+const PlaylistClip* Playlist::ClipAt(float x, float y)
+{
+   for (int i = (int)mGrid.GetClips().size() - 1; i >= 0; --i)
+   {
+      const PlaylistClip& clip = mGrid.GetClips()[i];
+      if (LaneOrderOf(clip) < 0)
+         continue;
+      if (ClipRect(clip).contains(x, y))
+         return &clip;
+   }
+   return nullptr;
+}
+
+bool Playlist::TapHitsControl(float x, float y)
+{
+   for (auto* control : GetUIControls())
+   {
+      if (control->TestClick(x, y, false, true))
+         return true;
+   }
+   return false;
+}
+
+const char* Playlist::KindName(PlaylistClipType type) const
+{
+   switch (type)
+   {
+      case PlaylistClipType::Snapshot:
+         return "snap";
+      case PlaylistClipType::Audio:
+         return "audio";
+      case PlaylistClipType::Automation:
+         return "auto";
+      case PlaylistClipType::Note:
+      default:
+         return "note";
+   }
+}
+
+void Playlist::CycleKind()
+{
+   switch (mCurrentKind)
+   {
+      case PlaylistClipType::Note:
+         mCurrentKind = PlaylistClipType::Automation;
+         break;
+      case PlaylistClipType::Automation:
+         mCurrentKind = PlaylistClipType::Snapshot;
+         break;
+      case PlaylistClipType::Snapshot:
+         mCurrentKind = PlaylistClipType::Audio;
+         break;
+      case PlaylistClipType::Audio:
+      default:
+         mCurrentKind = PlaylistClipType::Note;
+         break;
+   }
+   mKindButton->SetLabel(("kind:" + std::string(KindName(mCurrentKind))).c_str());
+}
+
+float Playlist::EditorTop() const
+{
+   return ControlsBottom() + 8 + TimelineHeight() + 8;
+}
+
+ofRectangle Playlist::EditorRect()
+{
+   if (mView != View::Editor || !IsClipSelected())
+      return ofRectangle(0, 0, 0, 0);
+   float w, h;
+   GetModuleDimensions(w, h);
+   return ofRectangle(kTimelineMargin, EditorTop(), w - kTimelineMargin * 2, h - EditorTop() - kTimelineMargin);
+}
+
+int Playlist::EditorCols() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   if (clip == nullptr)
+      return 1;
+   return std::max(1, (int)std::floor(clip->lengthBars * BeatsPerBar() + 0.5));
+}
+
+void Playlist::ToggleEditorNote(int col, int row)
+{
+   PlaylistClip* clip = SelectedClip();
+   if (clip == nullptr || clip->type != PlaylistClipType::Note)
+      return;
+   if (col < 0 || row < 0 || row >= kEditorRows)
+      return;
+   int pitch = (mEditOctave + 1) * 12 + (kEditorRows - 1 - row);
+   if (pitch < 0 || pitch > 127)
+      return;
+   for (size_t i = 0; i < clip->notes.size(); ++i)
+   {
+      if (clip->notes[i].pitch == pitch && std::fabs(clip->notes[i].startBeats - col) < 1e-6)
+      {
+         clip->notes.erase(clip->notes.begin() + i);
+         return;
+      }
+   }
+   PlaylistNoteEvent note;
+   note.pitch = pitch;
+   note.startBeats = col;
+   note.lengthBeats = 1.0;
+   note.velocity = 100;
+   clip->notes.push_back(note);
+}
+
 void Playlist::ToggleAutomationPoint(int col, int row)
 {
    PlaylistClip* clip = SelectedClip();
@@ -848,10 +945,15 @@ void Playlist::DrawModule()
    LayoutControls();
 
    mPositionSlider->Draw();
-   mResetButton->Draw();
-   mLoopCheckbox->Draw();
+   mKindButton->Draw();
    mDeleteButton->Draw();
    mDuplicateButton->Draw();
+   mEditButton->Draw();
+   mBackButton->Draw();
+   mResetButton->Draw();
+   mLaneAddButton->Draw();
+   mLaneRemoveButton->Draw();
+   mLoopCheckbox->Draw();
    mLinkButton->Draw();
    mCaptureCheckbox->Draw();
    mOctDownButton->Draw();
@@ -862,6 +964,14 @@ void Playlist::DrawModule()
    mLoopStartSlider->Draw();
    mLoopEndSlider->Draw();
 
+   if (mView == View::Timeline)
+      DrawTimeline();
+   else
+      DrawEditor();
+}
+
+void Playlist::DrawTimeline()
+{
    ofRectangle timeline = TimelineRect();
 
    // Loop range shading.
@@ -873,24 +983,24 @@ void Playlist::DrawModule()
       ofRect(timeline.x, timeline.y, (mLoopEnd - mLoopStart) * pixelsPerBar, timeline.height);
    }
 
-   // Track rows, bar lines, and labels.
-   for (int track = 0; track < mGrid.GetNumTracks(); ++track)
+   // Lanes, bar lines, and labels.
+   for (int order = 0; order < mGrid.GetNumLanes(); ++order)
    {
-      float rowTop = timeline.y + track * (kTrackHeight + kTrackGap);
+      float rowTop = timeline.y + order * (kLaneHeight + kLaneGap);
       ofFill();
-      ofSetColor(0, 0, 0, 90);
-      ofRect(timeline.x, rowTop, timeline.width, kTrackHeight);
+      if (mGrid.GetLanes()[order].muted)
+         ofSetColor(60, 60, 60, 90);
+      else
+         ofSetColor(0, 0, 0, 90);
+      ofRect(timeline.x, rowTop, timeline.width, kLaneHeight);
       ofNoFill();
       ofSetColor(255, 255, 255, 40);
-      ofRect(timeline.x, rowTop, timeline.width, kTrackHeight);
+      ofRect(timeline.x, rowTop, timeline.width, kLaneHeight);
 
-      if (track < (int)mGrid.GetTracks().size())
-      {
-         std::string name = mGrid.GetTracks()[track].name;
-         if (mGrid.GetTracks()[track].muted)
-            name += " (M)";
-         DrawTextNormal(name, timeline.x + 4, rowTop + 12);
-      }
+      std::string name = mGrid.GetLanes()[order].name;
+      if (mGrid.GetLanes()[order].muted)
+         name += " (M)";
+      DrawTextNormal(name, timeline.x + 4, rowTop + 12);
    }
    ofSetColor(255, 255, 255, 25);
    for (int bar = 0; bar <= mNumBars; bar += 4)
@@ -901,9 +1011,11 @@ void Playlist::DrawModule()
 
    double beatsPerBar = BeatsPerBar();
 
-   // Clips.
+   // Clips (any kind on any lane; overlaps allowed).
    for (const auto& clip : mGrid.GetClips())
    {
+      if (mGrid.LaneOrder(clip.laneId) < 0)
+         continue;
       ofRectangle rect = ClipRect(clip);
       ofColor color = IDrawableModule::GetColor(ClipTypeCategory(clip.type));
       ofFill();
@@ -917,7 +1029,7 @@ void Playlist::DrawModule()
       ofFill();
       ofSetColor(255, 255, 255, 90);
       ofRect(rect.getMaxX() - 4, rect.y + 4, 2, rect.height - 8);
-      std::string label = ClipTypeName(clip.type);
+      std::string label = KindName(clip.type);
       if (clip.type == PlaylistClipType::Audio)
       {
          if (!clip.samplePath.empty())
@@ -975,157 +1087,186 @@ void Playlist::DrawModule()
       ofSetColor(255, 80, 80, 230);
       ofLine(x, timeline.y - 2, x, timeline.y + timeline.height + 2);
    }
+}
 
-   // Editor area for the selected note, snapshot, automation, or audio clip.
-   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected())
+void Playlist::DrawEditor()
+{
+   ofRectangle timeline = TimelineRect();
+
+   // Miniature lane overview (context only, not interactive).
+   ofSetColor(255, 255, 255, 25);
+   for (int bar = 0; bar <= mNumBars; bar += 4)
    {
-      ofRectangle editor = EditorRect();
-      ofFill();
-      ofSetColor(0, 0, 0, 90);
-      ofRect(editor);
+      float x = timeline.x + timeline.width * bar / mNumBars;
+      ofLine(x, timeline.y, x, timeline.y + timeline.height);
+   }
+   ofFill();
+   for (const auto& clip : mGrid.GetClips())
+   {
+      if (mGrid.LaneOrder(clip.laneId) < 0)
+         continue;
+      ofRectangle rect = ClipRect(clip);
+      ofColor color = IDrawableModule::GetColor(ClipTypeCategory(clip.type));
+      color.a = (clip.id == mSelectedClipId) ? 220 : 80;
+      ofSetColor(color);
+      ofRect(rect.x, rect.y, rect.width, 6);
+   }
+   // Playhead tick.
+   double playhead = mPlayheadBar;
+   if (mLoopEnabled && playhead >= mLoopStart)
+      playhead = mGrid.WrapBarForLoop(playhead);
+   if (playhead >= 0 && playhead <= mNumBars)
+   {
+      float x = timeline.x + timeline.width * (float)playhead / mNumBars;
+      ofSetColor(255, 80, 80, 230);
+      ofLine(x, timeline.y - 2, x, timeline.y + timeline.height + 2);
    }
 
-   // Piano-roll editor for the selected note clip.
-   if (IsNoteClipSelected())
-   {
-      ofRectangle editor = EditorRect();
-      int cols = EditorCols();
-      float cellW = editor.width / cols;
-      for (int row = 0; row < kEditorRows; ++row)
-      {
-         for (int col = 0; col < cols; ++col)
-         {
-            float cx = editor.x + col * cellW;
-            float cy = editor.y + 14 + row * kEditorCellH;
-            ofNoFill();
-            ofSetColor(255, 255, 255, 30);
-            ofRect(cx, cy, cellW, kEditorCellH);
-         }
-      }
-      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-      ofFill();
-      ofSetColor(120, 220, 255, 220);
-      for (const auto& note : clip->notes)
-      {
-         int row = (kEditorRows - 1) - (note.pitch - (mEditOctave + 1) * 12);
-         int col = (int)std::floor(note.startBeats + 0.5);
-         if (row < 0 || row >= kEditorRows || col < 0 || col >= cols)
-            continue;
-         float noteWidth = cellW * (float)std::min(note.lengthBeats, (double)(cols - col));
-         ofRect(editor.x + col * cellW + 1, editor.y + 14 + row * kEditorCellH + 1, noteWidth - 2, kEditorCellH - 2);
-      }
-      ofSetColor(255, 255, 255, 200);
-      DrawTextNormal("octave " + ofToString(mEditOctave) + "  (tap to toggle, 1 beat each)", editor.x + 4, editor.y + 12);
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   if (clip == nullptr)
+      return;
 
-      // Missing-source warning for reference clips.
-      if (!clip->reference.empty() && TheSynth->FindModule(clip->reference) == nullptr)
-      {
-         ofSetColor(255, 120, 80);
-         DrawTextNormal("missing source: " + clip->reference + " (playing captured notes)", editor.x + 4, editor.y + editor.height - 2);
-      }
-   }
+   ofRectangle editor = EditorRect();
+   ofFill();
+   ofSetColor(0, 0, 0, 90);
+   ofRect(editor);
 
-   // Info panel for the selected snapshot clip.
-   if (IsSnapshotClipSelected())
-   {
-      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-      ofRectangle editor = EditorRect();
-      ofSetColor(255, 255, 255, 200);
-      DrawTextNormal("fires snapshot #" + ofToString(clip->snapshotIndex) + " at bar " + ofToString(clip->startBar, 1), editor.x + 4, editor.y + 14);
-      std::string source = clip->reference.empty() ? std::string("(no source: use link)") : clip->reference;
-      Snapshots* snapshots = clip->reference.empty() ? nullptr : dynamic_cast<Snapshots*>(TheSynth->FindModule(clip->reference));
-      if (snapshots == nullptr && !clip->reference.empty())
-      {
-         ofSetColor(255, 120, 80);
-         DrawTextNormal("missing source: " + clip->reference, editor.x + 4, editor.y + 30);
-      }
-      else
-      {
-         ofSetColor(255, 255, 255, 200);
-         DrawTextNormal("source: " + source, editor.x + 4, editor.y + 30);
-      }
-   }
+   if (clip->type == PlaylistClipType::Note)
+      DrawNoteEditor(editor, *clip);
+   else if (clip->type == PlaylistClipType::Automation)
+      DrawAutomationEditor(editor, *clip);
+   else if (clip->type == PlaylistClipType::Snapshot)
+      DrawSnapshotPanel(editor, *clip);
+   else if (clip->type == PlaylistClipType::Audio)
+      DrawAudioPanel(editor, *clip);
 
-   // Info panel for the selected audio clip.
-   if (IsAudioClipSelected())
-   {
-      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-      ofRectangle editor = EditorRect();
-      ofSetColor(255, 255, 255, 200);
-      if (clip->samplePath.empty())
-      {
-         DrawTextNormal("no file (use load)", editor.x + 4, editor.y + 14);
-      }
-      else
-      {
-         DrawTextNormal(clip->samplePath, editor.x + 4, editor.y + 14);
-         auto it = mAudioSamples.find(clip->id);
-         if (it != mAudioSamples.end() && it->second != nullptr)
-            DrawTextNormal(ofToString(it->second->LengthInSamples()) + " samples", editor.x + 4, editor.y + 30);
-         else if (mMissingAudioPaths.find(clip->samplePath) != mMissingAudioPaths.end())
-         {
-            ofSetColor(255, 120, 80);
-            DrawTextNormal("missing file (clip is silent)", editor.x + 4, editor.y + 30);
-         }
-         else
-         {
-            DrawTextNormal("loading...", editor.x + 4, editor.y + 30);
-         }
-      }
-   }
-
-   if (mCaptureArmed)
+   if (mCaptureArmed && (clip->type == PlaylistClipType::Note || clip->type == PlaylistClipType::Automation))
    {
       ofSetColor(255, 80, 80);
-      bool editorShown = IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected();
-      DrawTextNormal("recording into selected clip...", kTimelineMargin, EditorTop() + (editorShown ? EditorRect().height + 4 : 0));
+      DrawTextNormal("recording into selected clip...", editor.x + 4, editor.y + editor.height - 2);
    }
+}
 
-   // Curve editor for the selected automation clip.
-   if (IsAutomationClipSelected())
+void Playlist::DrawNoteEditor(ofRectangle editor, const PlaylistClip& clip)
+{
+   int cols = EditorCols();
+   float cellW = editor.width / cols;
+   for (int row = 0; row < kEditorRows; ++row)
    {
-      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-      ofRectangle editor = EditorRect();
-      int cols = EditorCols();
-      float cellW = editor.width / cols;
-      for (int row = 0; row < kEditorRows; ++row)
+      for (int col = 0; col < cols; ++col)
       {
-         for (int col = 0; col < cols; ++col)
-         {
-            float cx = editor.x + col * cellW;
-            float cy = editor.y + 14 + row * kEditorCellH;
-            ofNoFill();
-            ofSetColor(255, 255, 255, 30);
-            ofRect(cx, cy, cellW, kEditorCellH);
-         }
+         float cx = editor.x + col * cellW;
+         float cy = editor.y + 14 + row * kEditorCellH;
+         ofNoFill();
+         ofSetColor(255, 255, 255, 30);
+         ofRect(cx, cy, cellW, kEditorCellH);
       }
-      ofSetColor(255, 255, 255, 200);
-      DrawTextNormal("tap to set 0..1 (rec + learn slider captures live)", editor.x + 4, editor.y + 12);
+   }
+   ofFill();
+   ofSetColor(120, 220, 255, 220);
+   for (const auto& note : clip.notes)
+   {
+      int row = (kEditorRows - 1) - (note.pitch - (mEditOctave + 1) * 12);
+      int col = (int)std::floor(note.startBeats + 0.5);
+      if (row < 0 || row >= kEditorRows || col < 0 || col >= cols)
+         continue;
+      float noteWidth = cellW * (float)std::min(note.lengthBeats, (double)(cols - col));
+      ofRect(editor.x + col * cellW + 1, editor.y + 14 + row * kEditorCellH + 1, noteWidth - 2, kEditorCellH - 2);
+   }
+   ofSetColor(255, 255, 255, 200);
+   DrawTextNormal("octave " + ofToString(mEditOctave) + "  (tap to toggle, 1 beat each)", editor.x + 4, editor.y + 12);
 
-      ofFill();
-      ofSetColor(120, 255, 160, 220);
-      if (clip->automation.size() == 1)
+   if (!clip.reference.empty() && TheSynth->FindModule(clip.reference) == nullptr)
+   {
+      ofSetColor(255, 120, 80);
+      DrawTextNormal("missing source: " + clip.reference + " (playing captured notes)", editor.x + 4, editor.y + editor.height - 2);
+   }
+}
+
+void Playlist::DrawAutomationEditor(ofRectangle editor, const PlaylistClip& clip)
+{
+   int cols = EditorCols();
+   float cellW = editor.width / cols;
+   for (int row = 0; row < kEditorRows; ++row)
+   {
+      for (int col = 0; col < cols; ++col)
       {
-         float px = editor.x + (float)clip->automation[0].timeBeats * cellW;
-         float py = editor.y + 14 + (1.0f - clip->automation[0].value) * (kEditorRows * kEditorCellH);
+         float cx = editor.x + col * cellW;
+         float cy = editor.y + 14 + row * kEditorCellH;
+         ofNoFill();
+         ofSetColor(255, 255, 255, 30);
+         ofRect(cx, cy, cellW, kEditorCellH);
+      }
+   }
+   ofSetColor(255, 255, 255, 200);
+   DrawTextNormal("tap to set 0..1 (rec + learn slider captures live)", editor.x + 4, editor.y + 12);
+
+   ofFill();
+   ofSetColor(120, 255, 160, 220);
+   if (clip.automation.size() == 1)
+   {
+      float px = editor.x + (float)clip.automation[0].timeBeats * cellW;
+      float py = editor.y + 14 + (1.0f - clip.automation[0].value) * (kEditorRows * kEditorCellH);
+      ofRect(px - 2, py - 2, 5, 5);
+   }
+   else
+   {
+      for (size_t i = 1; i < clip.automation.size(); ++i)
+      {
+         float x1 = editor.x + (float)clip.automation[i - 1].timeBeats * cellW;
+         float y1 = editor.y + 14 + (1.0f - clip.automation[i - 1].value) * (kEditorRows * kEditorCellH);
+         float x2 = editor.x + (float)clip.automation[i].timeBeats * cellW;
+         float y2 = editor.y + 14 + (1.0f - clip.automation[i].value) * (kEditorRows * kEditorCellH);
+         ofLine(x1, y1, x2, y2);
+      }
+      for (const auto& point : clip.automation)
+      {
+         float px = editor.x + (float)point.timeBeats * cellW;
+         float py = editor.y + 14 + (1.0f - point.value) * (kEditorRows * kEditorCellH);
          ofRect(px - 2, py - 2, 5, 5);
+      }
+   }
+}
+
+void Playlist::DrawSnapshotPanel(ofRectangle editor, const PlaylistClip& clip)
+{
+   ofSetColor(255, 255, 255, 200);
+   DrawTextNormal("fires snapshot #" + ofToString(clip.snapshotIndex) + " at bar " + ofToString(clip.startBar, 1), editor.x + 4, editor.y + 14);
+   std::string source = clip.reference.empty() ? std::string("(no source: use link)") : clip.reference;
+   Snapshots* snapshots = clip.reference.empty() ? nullptr : dynamic_cast<Snapshots*>(TheSynth->FindModule(clip.reference));
+   if (snapshots == nullptr && !clip.reference.empty())
+   {
+      ofSetColor(255, 120, 80);
+      DrawTextNormal("missing source: " + clip.reference, editor.x + 4, editor.y + 30);
+   }
+   else
+   {
+      ofSetColor(255, 255, 255, 200);
+      DrawTextNormal("source: " + source, editor.x + 4, editor.y + 30);
+   }
+}
+
+void Playlist::DrawAudioPanel(ofRectangle editor, const PlaylistClip& clip)
+{
+   ofSetColor(255, 255, 255, 200);
+   if (clip.samplePath.empty())
+   {
+      DrawTextNormal("no file (use load)", editor.x + 4, editor.y + 14);
+   }
+   else
+   {
+      DrawTextNormal(clip.samplePath, editor.x + 4, editor.y + 14);
+      auto it = mAudioSamples.find(clip.id);
+      if (it != mAudioSamples.end() && it->second != nullptr)
+         DrawTextNormal(ofToString(it->second->LengthInSamples()) + " samples", editor.x + 4, editor.y + 30);
+      else if (mMissingAudioPaths.find(clip.samplePath) != mMissingAudioPaths.end())
+      {
+         ofSetColor(255, 120, 80);
+         DrawTextNormal("missing file (clip is silent)", editor.x + 4, editor.y + 30);
       }
       else
       {
-         for (size_t i = 1; i < clip->automation.size(); ++i)
-         {
-            float x1 = editor.x + (float)clip->automation[i - 1].timeBeats * cellW;
-            float y1 = editor.y + 14 + (1.0f - clip->automation[i - 1].value) * (kEditorRows * kEditorCellH);
-            float x2 = editor.x + (float)clip->automation[i].timeBeats * cellW;
-            float y2 = editor.y + 14 + (1.0f - clip->automation[i].value) * (kEditorRows * kEditorCellH);
-            ofLine(x1, y1, x2, y2);
-         }
-         for (const auto& point : clip->automation)
-         {
-            float px = editor.x + (float)point.timeBeats * cellW;
-            float py = editor.y + 14 + (1.0f - point.value) * (kEditorRows * kEditorCellH);
-            ofRect(px - 2, py - 2, 5, 5);
-         }
+         DrawTextNormal("loading...", editor.x + 4, editor.y + 30);
       }
    }
 }
@@ -1133,11 +1274,16 @@ void Playlist::DrawModule()
 void Playlist::GetModuleDimensions(float& width, float& height)
 {
    width = mWidth;
-   height = TimelineTop() + TimelineHeight() + kTimelineMargin;
-   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected())
+   if (mView == View::Timeline)
+   {
+      height = TimelineTop() + TimelineHeight() + kTimelineMargin;
+   }
+   else
+   {
       height = EditorTop() + kEditorRows * kEditorCellH + 16 + kTimelineMargin;
-   if (mCaptureArmed)
-      height += 14;
+      if (mCaptureArmed)
+         height += 14;
+   }
 }
 
 void Playlist::OnClicked(float x, float y, bool right)
@@ -1145,10 +1291,18 @@ void Playlist::OnClicked(float x, float y, bool right)
    if (right)
       return;
 
-   // Editors first (note piano roll, automation curve; snapshot and
-   // audio taps in the info panel do nothing).
-   if ((IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected()) && EditorRect().contains(x, y))
+   // The base implementation dispatches the tap to buttons, checkboxes,
+   // and sliders. Without this call none of the controls would work.
+   IDrawableModule::OnClicked(x, y, right);
+
+   // If a control consumed the tap, don't run timeline/editor logic.
+   if (TapHitsControl(x, y))
+      return;
+
+   if (mView == View::Editor)
    {
+      if (!EditorRect().contains(x, y))
+         return;
       if (IsNoteClipSelected())
       {
          ofRectangle editor = EditorRect();
@@ -1169,6 +1323,7 @@ void Playlist::OnClicked(float x, float y, bool right)
          if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
             ToggleAutomationPoint(col, row);
       }
+      // Snapshot/audio editor taps do nothing.
       mDragClipId = -1;
       mDragMode = DragMode::None;
       return;
@@ -1186,7 +1341,7 @@ void Playlist::OnClicked(float x, float y, bool right)
       mDragClipId = hit->id;
       mPressStartBar = hit->startBar;
       mPressLengthBars = hit->lengthBars;
-      mPressTrack = hit->trackIndex;
+      mPressLaneId = hit->laneId;
       ofRectangle rect = ClipRect(*hit);
       if (x >= rect.getMaxX() - kResizeZone)
          mDragMode = DragMode::Resize;
@@ -1195,43 +1350,40 @@ void Playlist::OnClicked(float x, float y, bool right)
       return;
    }
 
-   int track = TrackAt(y);
-   if (track >= 0 && TimelineRect().contains(x, y))
+   int order = LaneAt(y);
+   if (order >= 0 && order < mGrid.GetNumLanes() && TimelineRect().contains(x, y))
    {
       if (x < TimelineRect().x + kLabelWidth)
       {
-         // Tap the track label to mute/unmute: touch-first, no menus needed.
-         bool muted = track < (int)mGrid.GetTracks().size() ? mGrid.GetTracks()[track].muted : false;
-         mGrid.SetTrackMuted(track, !muted);
-         mDragClipId = -1;
-         mDragMode = DragMode::None;
+         // Tap the lane label to mute/unmute: touch-first, no menus needed.
+         int laneId = mGrid.GetLanes()[order].id;
+         mGrid.SetLaneMuted(laneId, !mGrid.GetLanes()[order].muted);
          return;
       }
       // Tap-to-add: touch-first, no modifier keys needed.
-      PlaylistClipType kind = PlaylistClipType::Note;
-      if (track < (int)mGrid.GetTracks().size())
-         kind = mGrid.GetTracks()[track].kind;
       double bar = PlaylistGrid::SnapBar(BarAt(x), 1.0);
-      int id = mGrid.AddClip(kind, track, bar, 1.0);
+      int id = mGrid.AddClip(mCurrentKind, mGrid.GetLanes()[order].id, bar, 1.0);
       if (id >= 0)
       {
          mSelectedClipId = id;
          mDragClipId = id;
          mPressStartBar = bar;
          mPressLengthBars = 1.0;
-         mPressTrack = track;
+         mPressLaneId = mGrid.GetLanes()[order].id;
          mDragMode = DragMode::Move;
       }
+      return;
    }
-   else
-   {
-      mSelectedClipId = -1;
-   }
+
+   mSelectedClipId = -1;
 }
 
 bool Playlist::MouseMoved(float x, float y)
 {
-   if (mDragClipId < 0)
+   // The base implementation drives slider drags and hovers.
+   IDrawableModule::MouseMoved(x, y);
+
+   if (mDragClipId < 0 || mView != View::Timeline)
       return false;
 
    PlaylistClip* clip = mGrid.FindClipById(mDragClipId);
@@ -1250,8 +1402,11 @@ bool Playlist::MouseMoved(float x, float y)
 
    if (mDragMode == DragMode::Move)
    {
-      int track = TrackAt(y);
-      mGrid.MoveClip(mDragClipId, mPressStartBar + barDelta, track >= 0 ? track : mPressTrack);
+      int order = LaneAt(y);
+      int laneId = mPressLaneId;
+      if (order >= 0 && order < mGrid.GetNumLanes())
+         laneId = mGrid.GetLanes()[order].id;
+      mGrid.MoveClip(mDragClipId, mPressStartBar + barDelta, laneId);
    }
    else if (mDragMode == DragMode::Resize)
    {
@@ -1262,6 +1417,9 @@ bool Playlist::MouseMoved(float x, float y)
 
 void Playlist::MouseReleased()
 {
+   // The base implementation releases buttons and sliders.
+   IDrawableModule::MouseReleased();
+
    mDragClipId = -1;
    mDragMode = DragMode::None;
 }
@@ -1271,6 +1429,11 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
    if (button == mResetButton)
    {
       TheTransport->Reset();
+      return;
+   }
+   if (button == mKindButton)
+   {
+      CycleKind();
       return;
    }
    if (button == mDeleteButton)
@@ -1285,6 +1448,8 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
          }
          mGrid.RemoveClip(mSelectedClipId);
          mSelectedClipId = -1;
+         if (mView == View::Editor)
+            SetView(View::Timeline);
       }
       return;
    }
@@ -1299,11 +1464,50 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
       }
       return;
    }
+   if (button == mEditButton)
+   {
+      if (IsClipSelected())
+         SetView(View::Editor);
+      return;
+   }
+   if (button == mBackButton)
+   {
+      SetView(View::Timeline);
+      return;
+   }
+   if (button == mLaneAddButton)
+   {
+      mGrid.AddLane("lane " + ofToString(mGrid.GetNumLanes() + 1));
+      SyncLaneCables();
+      return;
+   }
+   if (button == mLaneRemoveButton)
+   {
+      int laneId = -1;
+      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+      if (clip != nullptr)
+         laneId = clip->laneId;
+      else if (mGrid.GetNumLanes() > 0)
+         laneId = mGrid.GetLanes().back().id;
+      if (laneId >= 0 && mGrid.GetNumLanes() > 1)
+      {
+         mGrid.RemoveLane(laneId);
+         SyncLaneCables();
+         if (mGrid.FindClipById(mSelectedClipId) == nullptr)
+            mSelectedClipId = -1;
+      }
+      return;
+   }
    if (button == mLinkButton)
    {
       PlaylistClip* clip = SelectedClip();
       if (clip == nullptr)
          return;
+      if (clip->type == PlaylistClipType::Audio)
+      {
+         LoadAudioFileForSelectedClip();
+         return;
+      }
       std::vector<std::string> names;
       if (clip->type == PlaylistClipType::Note)
          names = TheSynth->GetModuleNames<NoteCanvas*>();
@@ -1315,11 +1519,6 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
          std::vector<std::string> lfos = TheSynth->GetModuleNames<LFO*>();
          names.insert(names.end(), recorders.begin(), recorders.end());
          names.insert(names.end(), lfos.begin(), lfos.end());
-      }
-      else if (clip->type == PlaylistClipType::Audio)
-      {
-         LoadAudioFileForSelectedClip();
-         return;
       }
       else
       {
@@ -1349,6 +1548,11 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
       mEditOctave = std::min(8, mEditOctave + 1);
       return;
    }
+   if (button == mLoadAudioButton)
+   {
+      LoadAudioFileForSelectedClip();
+      return;
+   }
 }
 
 void Playlist::CheckboxUpdated(Checkbox* checkbox, double time)
@@ -1356,8 +1560,6 @@ void Playlist::CheckboxUpdated(Checkbox* checkbox, double time)
    if (checkbox == mLoopCheckbox)
    {
       mGrid.SetLoop(mLoopEnabled, mLoopStart, mLoopEnd);
-      mLoopStartSlider->SetShowing(mLoopEnabled);
-      mLoopEndSlider->SetShowing(mLoopEnabled);
       SyncLoopToTransport(time);
    }
 }
@@ -1416,11 +1618,11 @@ void Playlist::SaveState(FileStreamOut& out)
    out << mGrid.ToText();
 
    // Explicit cable persistence (base class saving is suppressed so the
-   // dynamic cable counts stay aligned with the grid). Order: note,
-   // automation outputs, audio output.
+   // dynamic lane cable count stays aligned with the grid).
+   // Order: note, lane outputs in lane order, audio output.
    mNoteCable->SaveState(out);
-   out << (int)mAutomationCables.size();
-   for (auto* cable : mAutomationCables)
+   out << (int)mLaneCables.size();
+   for (auto* cable : mLaneCables)
       cable->SaveState(out);
    mAudioCable->SaveState(out);
 }
@@ -1444,19 +1646,22 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
       mGrid = PlaylistGrid();
       mGrid.SetNumBars(mNumBars);
       mGrid.SetLoop(mLoopEnabled, mLoopStart, mLoopEnd);
+      for (int i = 0; i < kDefaultNumLanes; ++i)
+         mGrid.AddLane("lane " + ofToString(i + 1));
    }
-   SyncAutomationCables();
+   SyncLaneCables();
 
-   if (rev >= 2)
+   if (rev >= 4)
    {
+      // Current format: note, lane outputs, audio output.
       mNoteCable->LoadState(in);
-      int numAutomationCables = 0;
-      in >> numAutomationCables;
+      int numLaneCables = 0;
+      in >> numLaneCables;
       PatchCableSource* dummy = nullptr;
-      for (int i = 0; i < numAutomationCables; ++i)
+      for (int i = 0; i < numLaneCables; ++i)
       {
-         if (i < (int)mAutomationCables.size())
-            mAutomationCables[i]->LoadState(in);
+         if (i < (int)mLaneCables.size())
+            mLaneCables[i]->LoadState(in);
          else
          {
             if (dummy == nullptr)
@@ -1464,12 +1669,27 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
             dummy->LoadState(in);
          }
       }
-      if (rev >= 3)
-         mAudioCable->LoadState(in);
+      mAudioCable->LoadState(in);
    }
-   // Older saves predate parts of the explicit cable set: rev 0/1 had only
-   // the base-class note output (already restored above), rev 2 adds
-   // note/automation cables. Missing sections stay unpatched.
+   else if (rev >= 2)
+   {
+      // Pre-rebuild format: note, per-track automation outputs, audio.
+      // Clips migrate via the grid blob; patches need re-patching, so the
+      // old cable sections are parsed without creating anything.
+      bool wasLoadingPreset = PatchCableSource::sIsLoadingModulePreset;
+      PatchCableSource::sIsLoadingModulePreset = true;
+      PatchCableSource dummy(this, kConnectionType_Special);
+      dummy.LoadState(in);
+      int numOldCables = 0;
+      in >> numOldCables;
+      for (int i = 0; i < numOldCables; ++i)
+         dummy.LoadState(in);
+      if (rev >= 3)
+         dummy.LoadState(in);
+      PatchCableSource::sIsLoadingModulePreset = wasLoadingPreset;
+   }
+   // rev 0/1 saves predate explicit cables: the base class already
+   // restored the note output above, other cables stay unpatched.
    ClearAudioSamples();
    mSelectedClipId = -1;
    mDragClipId = -1;
@@ -1480,8 +1700,7 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
    mLastWindowEnd = 0;
    mLastPollBar = 0;
    mFirstPollDone = false;
-   mLoopStartSlider->SetShowing(mLoopEnabled);
-   mLoopEndSlider->SetShowing(mLoopEnabled);
+   SetView(View::Timeline);
 }
 
 void Playlist::LoadLayout(const ofxJSONElement& moduleInfo)

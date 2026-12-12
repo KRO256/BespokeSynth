@@ -20,8 +20,8 @@
 //  Bespoke
 //
 //  FL-studio-style clip timeline synced to the Transport.
-//  Stage 1: spawnable module with transport readout, loop range UI,
-//  and save/restore of the underlying PlaylistGrid.
+//  Lanes are untyped: any clip kind can be freely placed on any lane,
+//  and overlapping clips merge at playback.
 //
 
 #pragma once
@@ -86,7 +86,7 @@ public:
 
    void SaveState(FileStreamOut& out) override;
    void LoadState(FileStreamIn& in, int rev) override;
-   int GetModuleSaveStateRev() const override { return 3; }
+   int GetModuleSaveStateRev() const override { return 4; }
 
    bool ShouldSuppressAutomaticOutputCable() override { return true; }
    bool ShouldSavePatchCableSources() const override { return false; }
@@ -100,6 +100,12 @@ protected:
    void MouseReleased() override;
 
 private:
+   enum class View
+   {
+      Timeline,
+      Editor
+   };
+
    enum class DragMode
    {
       None,
@@ -110,30 +116,40 @@ private:
    //IDrawableModule
    void DrawModule() override;
    void GetModuleDimensions(float& width, float& height) override;
+   void DrawTimeline();
+   void DrawEditor();
+   void DrawNoteEditor(ofRectangle editor, const PlaylistClip& clip);
+   void DrawAutomationEditor(ofRectangle editor, const PlaylistClip& clip);
+   void DrawSnapshotPanel(ofRectangle editor, const PlaylistClip& clip);
+   void DrawAudioPanel(ofRectangle editor, const PlaylistClip& clip);
 
    void SyncLoopToTransport(double time);
+   bool TapHitsControl(float x, float y);
+   void SetView(View view);
+   float ControlsBottom() const;
    float TimelineTop() const;
    float TimelineHeight() const;
    ofRectangle TimelineRect();
    ofRectangle ClipRect(const PlaylistClip& clip);
-   int TrackAt(float y);
+   int LaneAt(float y);
    double BarAt(float x);
    const PlaylistClip* ClipAt(float x, float y);
+   int LaneOrderOf(const PlaylistClip& clip) const;
+   bool IsClipSelected() const;
    bool IsNoteClipSelected() const;
    bool IsSnapshotClipSelected() const;
    bool IsAutomationClipSelected() const;
    bool IsAudioClipSelected() const;
    PlaylistClip* SelectedClip();
-   int AudioCableIndex() const { return 1 + (int)mAutomationCables.size(); }
-   void SyncAutomationCables();
-   int CountAutomationTracks() const;
-   int AutomationTrackGridIndex(int automationTrack) const;
+   void SyncLaneCables();
+   int AudioCableIndex();
    void LayoutControls();
-   float ControlsBottom() const;
    float EditorTop() const;
    ofRectangle EditorRect();
    int EditorCols() const;
    double BeatsPerBar() const;
+   const char* KindName(PlaylistClipType type) const;
+   void CycleKind();
    void ToggleEditorNote(int col, int row);
    void ToggleAutomationPoint(int col, int row);
    void LoadAudioFileForSelectedClip();
@@ -158,33 +174,48 @@ private:
    int mLoopEnd{ 8 };
    int mNumBars{ 32 };
 
+   View mView{ View::Timeline };
+   PlaylistClipType mCurrentKind{ PlaylistClipType::Note };
+
    FloatSlider* mPositionSlider{ nullptr };
-   Checkbox* mLoopCheckbox{ nullptr };
-   IntSlider* mLoopStartSlider{ nullptr };
-   IntSlider* mLoopEndSlider{ nullptr };
    ClickButton* mResetButton{ nullptr };
+   Checkbox* mLoopCheckbox{ nullptr };
+   ClickButton* mKindButton{ nullptr };
    ClickButton* mDeleteButton{ nullptr };
    ClickButton* mDuplicateButton{ nullptr };
+   ClickButton* mEditButton{ nullptr };
+   ClickButton* mBackButton{ nullptr };
+   ClickButton* mLaneAddButton{ nullptr };
+   ClickButton* mLaneRemoveButton{ nullptr };
    ClickButton* mLinkButton{ nullptr };
+   Checkbox* mCaptureCheckbox{ nullptr };
+   bool mCaptureArmed{ false };
    ClickButton* mOctDownButton{ nullptr };
    ClickButton* mOctUpButton{ nullptr };
-   Checkbox* mCaptureCheckbox{ nullptr };
+   int mEditOctave{ 4 };
    IntSlider* mSnapshotIndexSlider{ nullptr };
-   FloatSlider* mLearnSlider{ nullptr };
-   float mLearnValue{ 0 };
    int mSnapshotIndexEdit{ 0 };
    int mSnapshotSyncClipId{ -2 };
-   bool mCaptureArmed{ false };
-   bool mAudioPollerAdded{ false };
-   int mEditOctave{ 4 };
-
-   PatchCableSource* mNoteCable{ nullptr };
-   std::vector<PatchCableSource*> mAutomationCables;
-   PatchCableSource* mAudioCable{ nullptr };
-   std::map<int, Sample*> mAudioSamples;
-   std::set<std::string> mMissingAudioPaths;
-   double mLastAudioPreStart{ 0 };
+   FloatSlider* mLearnSlider{ nullptr };
+   float mLearnValue{ 0 };
    ClickButton* mLoadAudioButton{ nullptr };
+   IntSlider* mLoopStartSlider{ nullptr };
+   IntSlider* mLoopEndSlider{ nullptr };
+
+   int mSelectedClipId{ -1 };
+   int mDragClipId{ -1 };
+   DragMode mDragMode{ DragMode::None };
+   float mPressX{ 0 };
+   float mPressY{ 0 };
+   double mPressStartBar{ 0 };
+   double mPressLengthBars{ 1 };
+   int mPressLaneId{ -1 };
+
+   bool mAudioPollerAdded{ false };
+   PatchCableSource* mNoteCable{ nullptr };
+   std::vector<PatchCableSource*> mLaneCables;
+   PatchCableSource* mAudioCable{ nullptr };
+
    moodycamel::ReaderWriterQueue<NoteMessage> mCaptureQueue{ 256 };
 
    struct PendingNoteOff
@@ -197,12 +228,7 @@ private:
    double mLastPollBar{ 0 };
    bool mFirstPollDone{ false };
 
-   int mSelectedClipId{ -1 };
-   int mDragClipId{ -1 };
-   DragMode mDragMode{ DragMode::None };
-   float mPressX{ 0 };
-   float mPressY{ 0 };
-   double mPressStartBar{ 0 };
-   double mPressLengthBars{ 1 };
-   int mPressTrack{ 0 };
+   std::map<int, Sample*> mAudioSamples;
+   std::set<std::string> mMissingAudioPaths;
+   double mLastAudioPreStart{ 0 };
 };

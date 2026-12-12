@@ -20,8 +20,8 @@
 //  Bespoke
 //
 //  UI-independent playlist data model (no JUCE/Bespoke dependencies).
-//  Owns tracks, clips, loop range, grid snapping, and the text
-//  serialization used for both unit tests and .bsk save/restore.
+//  FL-studio-style: lanes are untyped, clips of any kind can be freely
+//  placed on any lane, and overlapping clips are allowed (they merge).
 //  The audio thread only reads this data; all mutation happens on the
 //  UI thread, so no locks are taken here.
 //
@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -74,14 +75,14 @@ struct PlaylistNoteEvent
 struct PlaylistAutomationPoint
 {
    double timeBeats{ 0 }; //offset within the clip, in beats
-   float value{ 0 };
+   float value{ 0 }; //normalized 0..1
 };
 
 struct PlaylistClip
 {
    int id{ -1 };
    PlaylistClipType type{ PlaylistClipType::Note };
-   int trackIndex{ 0 };
+   int laneId{ 0 };
    double startBar{ 0 }; //in bars (measures), fractional allowed pre-snap
    double lengthBars{ 1 }; //in bars, always >= kMinLengthBars after edits
    std::string reference; //source module path for reference-type clips, empty means embedded
@@ -94,10 +95,9 @@ struct PlaylistClip
    bool ContainsBar(double bar) const { return bar >= startBar && bar < EndBar(); }
 };
 
-struct PlaylistTrack
+struct PlaylistLane
 {
-   int index{ 0 };
-   PlaylistClipType kind{ PlaylistClipType::Note };
+   int id{ 0 };
    std::string name;
    bool muted{ false };
 };
@@ -113,6 +113,51 @@ public:
       if (beatsPerBar <= 0)
          return 0;
       return beats / beatsPerBar;
+   }
+
+   static double SnapBar(double bar, double gridBars)
+   {
+      if (gridBars <= 0)
+         return std::max(0.0, bar);
+      return std::max(0.0, std::floor(bar / gridBars + 0.5) * gridBars);
+   }
+
+   static double WrapIntoLoop(double bar, int loopStart, double length)
+   {
+      double rel = std::fmod(bar - (double)loopStart, length);
+      if (rel < 0)
+         rel += length;
+      return (double)loopStart + rel;
+   }
+
+   // Wraps a transport bar position into the loop range. No-op when the
+   // loop is disabled or degenerate. Pure function for testability.
+   double WrapBarForLoop(double bar) const
+   {
+      if (!mLoopEnabled || mLoopEnd <= mLoopStart)
+         return bar;
+      double length = (double)(mLoopEnd - mLoopStart);
+      return WrapIntoLoop(bar, mLoopStart, length);
+   }
+
+   // Loop-aware trigger test: does an event at eventBar fall inside the
+   // half-open scheduling window (windowStart, windowEnd]? Pure function.
+   static bool IsBarTriggered(double eventBar, double windowStart, double windowEnd, bool loopEnabled, int loopStart, int loopEnd)
+   {
+      if (!(windowEnd > windowStart))
+         return false;
+      if (!loopEnabled || loopEnd <= loopStart)
+         return eventBar > windowStart && eventBar <= windowEnd;
+      double length = (double)(loopEnd - loopStart);
+      if (windowEnd - windowStart >= length)
+         return true; //window covers the whole loop, so every loop-relative position triggers
+      double event = WrapIntoLoop(eventBar, loopStart, length);
+      double start = WrapIntoLoop(windowStart, loopStart, length);
+      double end = WrapIntoLoop(windowEnd, loopStart, length);
+      if (end >= start)
+         return event > start && event <= end;
+      // Window spans the loop boundary; it covers (start, loopEnd) and [loopStart, end].
+      return event > start || event <= end;
    }
 
    static bool AutomationPointEarlier(const PlaylistAutomationPoint& a, const PlaylistAutomationPoint& b)
@@ -150,50 +195,10 @@ public:
       return true;
    }
 
-   static double WrapIntoLoop(double bar, int loopStart, double length)
-   {
-      double rel = std::fmod(bar - (double)loopStart, length);
-      if (rel < 0)
-         rel += length;
-      return (double)loopStart + rel;
-   }
-
-   // Loop-aware trigger test: does an event at eventBar fall inside the
-   // half-open scheduling window (windowStart, windowEnd]? Pure function.
-   static bool IsBarTriggered(double eventBar, double windowStart, double windowEnd, bool loopEnabled, int loopStart, int loopEnd)
-   {
-      if (!(windowEnd > windowStart))
-         return false;
-      if (!loopEnabled || loopEnd <= loopStart)
-         return eventBar > windowStart && eventBar <= windowEnd;
-      double length = (double)(loopEnd - loopStart);
-      if (windowEnd - windowStart >= length)
-         return true; //window covers the whole loop, so every loop-relative position triggers
-      double event = WrapIntoLoop(eventBar, loopStart, length);
-      double start = WrapIntoLoop(windowStart, loopStart, length);
-      double end = WrapIntoLoop(windowEnd, loopStart, length);
-      if (end >= start)
-         return event > start && event <= end;
-      // Window spans the loop boundary; it covers (start, loopEnd) and [loopStart, end].
-      return event > start || event <= end;
-   }
-
-   int GetNumTracks() const { return (int)mTracks.size(); }
+   int GetNumLanes() const { return (int)mLanes.size(); }
    int GetNumClips() const { return (int)mClips.size(); }
-   const std::vector<PlaylistTrack>& GetTracks() const { return mTracks; }
+   const std::vector<PlaylistLane>& GetLanes() const { return mLanes; }
    const std::vector<PlaylistClip>& GetClips() const { return mClips; }
-
-   void SetTrackMuted(int trackIndex, bool muted)
-   {
-      for (auto& track : mTracks)
-      {
-         if (track.index == trackIndex)
-         {
-            track.muted = muted;
-            return;
-         }
-      }
-   }
 
    bool LoopEnabled() const { return mLoopEnabled; }
    int LoopStart() const { return mLoopStart; }
@@ -209,51 +214,65 @@ public:
 
    void SetNumBars(int numBars) { mNumBars = std::max(4, std::min(numBars, (int)kMaxBars)); }
 
-   static double SnapBar(double bar, double gridBars)
+   int AddLane(const std::string& name)
    {
-      if (gridBars <= 0)
-         return std::max(0.0, bar);
-      return std::max(0.0, std::floor(bar / gridBars + 0.5) * gridBars);
+      PlaylistLane lane;
+      lane.id = mNextLaneId++;
+      lane.name = name;
+      mLanes.push_back(lane);
+      return lane.id;
    }
 
-   // Wraps a transport bar position into the loop range. No-op when the
-   // loop is disabled or degenerate. Pure function for testability.
-   double WrapBarForLoop(double bar) const
+   // Removing a lane also removes its clips, like FL Studio does.
+   bool RemoveLane(int laneId)
    {
-      if (!mLoopEnabled || mLoopEnd <= mLoopStart)
-         return bar;
-      double length = (double)(mLoopEnd - mLoopStart);
-      double wrapped = std::fmod(bar - (double)mLoopStart, length);
-      if (wrapped < 0)
-         wrapped += length;
-      return (double)mLoopStart + wrapped;
+      auto it = FindLane(laneId);
+      if (it == mLanes.end())
+         return false;
+      mLanes.erase(it);
+      for (size_t i = 0; i < mClips.size();)
+      {
+         if (mClips[i].laneId == laneId)
+            mClips.erase(mClips.begin() + i);
+         else
+            ++i;
+      }
+      return true;
    }
 
-   int AddTrack(PlaylistClipType kind, const std::string& name)
+   void SetLaneMuted(int laneId, bool muted)
    {
-      PlaylistTrack track;
-      track.index = (int)mTracks.size();
-      track.kind = kind;
-      track.name = name;
-      mTracks.push_back(track);
-      return track.index;
+      auto it = FindLane(laneId);
+      if (it != mLanes.end())
+         it->muted = muted;
    }
 
-   void ClearTracks()
+   const PlaylistLane* FindLaneById(int laneId) const
    {
-      mTracks.clear();
-      mClips.clear();
+      auto it = FindLaneConst(laneId);
+      return it == mLanes.end() ? nullptr : &(*it);
    }
 
-   // Returns the new clip id, or -1 on invalid input.
-   int AddClip(PlaylistClipType type, int trackIndex, double startBar, double lengthBars, double gridBars = 1.0)
+   int LaneOrder(int laneId) const
    {
-      if (trackIndex < 0 || lengthBars <= 0)
+      for (size_t i = 0; i < mLanes.size(); ++i)
+      {
+         if (mLanes[i].id == laneId)
+            return (int)i;
+      }
+      return -1;
+   }
+
+   // Returns the new clip id, or -1 on invalid input. Overlapping clips
+   // on the same lane are allowed; overlapping clips merge at playback.
+   int AddClip(PlaylistClipType type, int laneId, double startBar, double lengthBars, double gridBars = 1.0)
+   {
+      if (FindLaneConst(laneId) == mLanes.end() || lengthBars <= 0)
          return -1;
       PlaylistClip clip;
       clip.id = mNextClipId++;
       clip.type = type;
-      clip.trackIndex = trackIndex;
+      clip.laneId = laneId;
       clip.startBar = SnapBar(startBar, gridBars);
       clip.lengthBars = std::max(kMinLengthBars, SnapBar(lengthBars, gridBars));
       if (clip.lengthBars < kMinLengthBars)
@@ -271,14 +290,16 @@ public:
       return true;
    }
 
-   bool MoveClip(int clipId, double newStartBar, int newTrackIndex = -1, double gridBars = 1.0)
+   bool MoveClip(int clipId, double newStartBar, int newLaneId = -1, double gridBars = 1.0)
    {
       auto it = FindClip(clipId);
       if (it == mClips.end())
          return false;
+      if (newLaneId >= 0 && FindLaneConst(newLaneId) == mLanes.end())
+         return false;
       it->startBar = SnapBar(newStartBar, gridBars);
-      if (newTrackIndex >= 0)
-         it->trackIndex = newTrackIndex;
+      if (newLaneId >= 0)
+         it->laneId = newLaneId;
       return true;
    }
 
@@ -326,22 +347,39 @@ public:
       return result;
    }
 
+   std::vector<const PlaylistClip*> GetClipsOnLane(int laneId) const
+   {
+      std::vector<const PlaylistClip*> result;
+      for (const auto& clip : mClips)
+      {
+         if (clip.laneId == laneId)
+            result.push_back(&clip);
+      }
+      return result;
+   }
+
    void ClearClips() { mClips.clear(); }
+
+   void Clear()
+   {
+      mLanes.clear();
+      mClips.clear();
+   }
 
    // Text serialization shared by unit tests and .bsk save/restore.
    // The module stores this blob as a single string in the FileStream.
    std::string ToText() const
    {
       std::ostringstream out;
-      out << "playlist-grid-v1\n";
-      out << (mLoopEnabled ? 1 : 0) << ' ' << mLoopStart << ' ' << mLoopEnd << ' ' << mNumBars << ' ' << mNextClipId << ' ' << mTracks.size() << ' ' << mClips.size() << '\n';
-      for (const auto& track : mTracks)
+      out << "playlist-lanes-v1\n";
+      out << (mLoopEnabled ? 1 : 0) << ' ' << mLoopStart << ' ' << mLoopEnd << ' ' << mNumBars << ' ' << mNextClipId << ' ' << mNextLaneId << ' ' << mLanes.size() << ' ' << mClips.size() << '\n';
+      for (const auto& lane : mLanes)
       {
-         out << "T " << track.index << ' ' << PlaylistClipTypeToInt(track.kind) << ' ' << (track.muted ? 1 : 0) << ' ' << track.name << '\n';
+         out << "L " << lane.id << ' ' << (lane.muted ? 1 : 0) << ' ' << lane.name << '\n';
       }
       for (const auto& clip : mClips)
       {
-         out << "C " << clip.id << ' ' << PlaylistClipTypeToInt(clip.type) << ' ' << clip.trackIndex << ' ' << clip.startBar << ' ' << clip.lengthBars << ' ' << clip.snapshotIndex << '\n';
+         out << "C " << clip.id << ' ' << PlaylistClipTypeToInt(clip.type) << ' ' << clip.laneId << ' ' << clip.startBar << ' ' << clip.lengthBars << ' ' << clip.snapshotIndex << '\n';
          out << "R " << clip.reference << '\n';
          out << "S " << clip.samplePath << '\n';
          out << "N " << clip.notes.size() << '\n';
@@ -358,44 +396,56 @@ public:
    {
       std::istringstream in(text);
       std::string header;
-      if (!std::getline(in, header) || header != "playlist-grid-v1")
+      if (!std::getline(in, header))
          return false;
-      size_t trackCount = 0, clipCount = 0;
+      if (header == "playlist-grid-v1")
+         return MigrateFromTracks(in);
+      if (header != "playlist-lanes-v1")
+         return false;
+      size_t laneCount = 0, clipCount = 0;
       int loopFlag = 0;
-      if (!(in >> loopFlag >> mLoopStart >> mLoopEnd >> mNumBars >> mNextClipId >> trackCount >> clipCount))
+      if (!(in >> loopFlag >> mLoopStart >> mLoopEnd >> mNumBars >> mNextClipId >> mNextLaneId >> laneCount >> clipCount))
          return false;
       mLoopEnabled = (loopFlag != 0);
       std::string line;
       std::getline(in, line); //consume end of line
-      mTracks.clear();
+      mLanes.clear();
       mClips.clear();
-      for (size_t i = 0; i < trackCount; ++i)
+      for (size_t i = 0; i < laneCount; ++i)
       {
          if (!std::getline(in, line))
             return false;
          std::istringstream row(line);
          char tag = 0;
-         int index = 0, kind = 0, muted = 0;
+         int id = 0, muted = 0;
          std::string name;
-         if (!(row >> tag >> index >> kind >> muted) || tag != 'T')
+         if (!(row >> tag >> id >> muted) || tag != 'L')
             return false;
          std::getline(row, name);
          if (!name.empty() && name[0] == ' ')
             name.erase(0, 1);
-         PlaylistTrack track;
-         track.index = index;
-         track.kind = PlaylistClipTypeFromInt(kind);
-         track.muted = (muted != 0);
-         track.name = name;
-         mTracks.push_back(track);
+         PlaylistLane lane;
+         lane.id = id;
+         lane.muted = (muted != 0);
+         lane.name = name;
+         if (lane.id >= mNextLaneId)
+            mNextLaneId = lane.id + 1;
+         mLanes.push_back(lane);
       }
+      return ReadClips(in, clipCount);
+   }
+
+private:
+   bool ReadClips(std::istringstream& in, size_t clipCount)
+   {
+      std::string line;
       for (size_t i = 0; i < clipCount; ++i)
       {
          PlaylistClip clip;
          char tag = 0;
          int typeInt = 0;
          size_t noteCount = 0, autoCount = 0;
-         if (!(in >> tag >> clip.id >> typeInt >> clip.trackIndex >> clip.startBar >> clip.lengthBars >> clip.snapshotIndex) || tag != 'C')
+         if (!(in >> tag >> clip.id >> typeInt >> clip.laneId >> clip.startBar >> clip.lengthBars >> clip.snapshotIndex) || tag != 'C')
             return false;
          clip.type = PlaylistClipTypeFromInt(typeInt);
          std::getline(in, line); //consume end of line
@@ -433,7 +483,60 @@ public:
       return true;
    }
 
-private:
+   // Reads the pre-rebuild typed-track format ("playlist-grid-v1") and
+   // converts tracks 1:1 into lanes. Clips migrate with their content;
+   // cable patches are not migrated (fresh outputs, needs re-patching).
+   bool MigrateFromTracks(std::istringstream& in)
+   {
+      size_t trackCount = 0, clipCount = 0;
+      int loopFlag = 0, numBars = 32, nextClipId = 0;
+      int loopStart = 0, loopEnd = 8;
+      if (!(in >> loopFlag >> loopStart >> loopEnd >> numBars >> nextClipId >> trackCount >> clipCount))
+         return false;
+      mLoopEnabled = (loopFlag != 0);
+      mLoopStart = loopStart;
+      mLoopEnd = loopEnd;
+      mNumBars = numBars;
+      mNextClipId = nextClipId;
+      std::string line;
+      std::getline(in, line); //consume end of line
+      mLanes.clear();
+      mClips.clear();
+      mNextLaneId = 0;
+      std::map<int, int> trackToLane;
+      for (size_t i = 0; i < trackCount; ++i)
+      {
+         if (!std::getline(in, line))
+            return false;
+         std::istringstream row(line);
+         char tag = 0;
+         int index = 0, kind = 0, muted = 0;
+         std::string name;
+         if (!(row >> tag >> index >> kind >> muted) || tag != 'T')
+            return false;
+         std::getline(row, name);
+         if (!name.empty() && name[0] == ' ')
+            name.erase(0, 1);
+         PlaylistLane lane;
+         lane.id = mNextLaneId++;
+         lane.muted = (muted != 0);
+         lane.name = name;
+         trackToLane[index] = lane.id;
+         mLanes.push_back(lane);
+      }
+      if (!ReadClips(in, clipCount))
+         return false;
+      // Remap the old track indices to the new lane ids.
+      for (auto& clip : mClips)
+      {
+         auto found = trackToLane.find(clip.laneId);
+         if (found == trackToLane.end())
+            return false;
+         clip.laneId = found->second;
+      }
+      return true;
+   }
+
    typename std::vector<PlaylistClip>::iterator FindClip(int clipId)
    {
       for (auto it = mClips.begin(); it != mClips.end(); ++it)
@@ -454,11 +557,32 @@ private:
       return mClips.end();
    }
 
-   std::vector<PlaylistTrack> mTracks;
+   typename std::vector<PlaylistLane>::iterator FindLane(int laneId)
+   {
+      for (auto it = mLanes.begin(); it != mLanes.end(); ++it)
+      {
+         if (it->id == laneId)
+            return it;
+      }
+      return mLanes.end();
+   }
+
+   typename std::vector<PlaylistLane>::const_iterator FindLaneConst(int laneId) const
+   {
+      for (auto it = mLanes.begin(); it != mLanes.end(); ++it)
+      {
+         if (it->id == laneId)
+            return it;
+      }
+      return mLanes.end();
+   }
+
+   std::vector<PlaylistLane> mLanes;
    std::vector<PlaylistClip> mClips;
    bool mLoopEnabled{ false };
    int mLoopStart{ 0 };
    int mLoopEnd{ 8 };
    int mNumBars{ 32 };
    int mNextClipId{ 0 };
+   int mNextLaneId{ 0 };
 };
