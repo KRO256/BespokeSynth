@@ -50,7 +50,9 @@ static const float kLaneGap = 4; //room for a touch-friendly cable nub per lane
 static const float kResizeZone = 10; //touch-friendly edge handle width
 static const float kLabelWidth = 60; //tap zone that toggles lane mute
 static const int kEditorRows = 12;
+static const int kPianoRows = 24; //two octaves in the note editor
 static const float kEditorCellH = 12;
+static const float kPianoKeysWidth = 44;
 
 static ModuleCategory ClipTypeCategory(PlaylistClipType type)
 {
@@ -706,6 +708,9 @@ void Playlist::SetView(View view)
    mView = view;
    mDragClipId = -1;
    mDragMode = DragMode::None;
+   mEditDragNote = -1;
+   mEditMoved = false;
+   mEditFreshNote = false;
 }
 
 float Playlist::TimelineTop() const
@@ -957,30 +962,177 @@ int Playlist::EditorCols() const
    return std::max(1, (int)std::floor(clip->lengthBars * BeatsPerBar() + 0.5));
 }
 
-void Playlist::ToggleEditorNote(int col, int row)
+int Playlist::EditorRowCount() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   if (clip != nullptr && clip->type == PlaylistClipType::Note)
+      return kPianoRows;
+   return kEditorRows;
+}
+
+static double SnapBeat(double beat)
+{
+   return std::floor(beat * 4 + 0.5) / 4;
+}
+
+static bool IsBlackKey(int pitch)
+{
+   switch (pitch % 12)
+   {
+      case 1:
+      case 3:
+      case 6:
+      case 8:
+      case 10:
+         return true;
+      default:
+         return false;
+   }
+}
+
+int Playlist::EditorRowPitch(int row) const
+{
+   return (mEditOctave + 1) * 12 + (EditorRowCount() - 1 - row);
+}
+
+// Grid geometry shared by drawing and hit-testing. Returns false when the
+// editor isn't showing a note grid.
+bool Playlist::EditorGridGeometry(float& gridX, float& gridY, float& cellW, int& cols, int& rows) const
+{
+   if (mView != View::Editor || !IsNoteClipSelected())
+      return false;
+   ofRectangle editor = const_cast<Playlist*>(this)->EditorRect();
+   cols = EditorCols();
+   rows = EditorRowCount();
+   cellW = (editor.width - kPianoKeysWidth) / cols;
+   gridX = editor.x + kPianoKeysWidth;
+   gridY = editor.y + 14;
+   return cellW > 0;
+}
+
+ofRectangle Playlist::EditorNoteRect(const PlaylistNoteEvent& note, float gridX, float gridY, float cellW) const
+{
+   int row = (EditorRowCount() - 1) - (note.pitch - (mEditOctave + 1) * 12);
+   float x = gridX + (float)note.startBeats * cellW;
+   float width = cellW * (float)note.lengthBeats;
+   return ofRectangle(x, gridY + row * kEditorCellH, width, kEditorCellH);
+}
+
+int Playlist::FindEditorNote(float x, float y, bool& outRightEdge) const
+{
+   outRightEdge = false;
+   PlaylistClip* clip = const_cast<Playlist*>(this)->SelectedClip();
+   if (clip == nullptr || clip->type != PlaylistClipType::Note)
+      return -1;
+   float gridX = 0, gridY = 0, cellW = 0;
+   int cols = 0, rows = 0;
+   if (!EditorGridGeometry(gridX, gridY, cellW, cols, rows))
+      return -1;
+   for (int i = (int)clip->notes.size() - 1; i >= 0; --i)
+   {
+      ofRectangle rect = EditorNoteRect(clip->notes[i], gridX, gridY, cellW);
+      ofRectangle hit = rect.grow(2); //touch-friendly hit area
+      if (hit.contains(x, y))
+      {
+         outRightEdge = (x >= rect.getMaxX() - 6);
+         return i;
+      }
+   }
+   return -1;
+}
+
+void Playlist::PressEditorNote(float x, float y)
 {
    PlaylistClip* clip = SelectedClip();
    if (clip == nullptr || clip->type != PlaylistClipType::Note)
       return;
-   if (col < 0 || row < 0 || row >= kEditorRows)
-      return;
-   int pitch = (mEditOctave + 1) * 12 + (kEditorRows - 1 - row);
-   if (pitch < 0 || pitch > 127)
-      return;
-   for (size_t i = 0; i < clip->notes.size(); ++i)
+   mEditPressX = x;
+   mEditPressY = y;
+   mEditMoved = false;
+   mEditDragNote = -1;
+
+   bool rightEdge = false;
+   int index = FindEditorNote(x, y, rightEdge);
+   if (index >= 0)
    {
-      if (clip->notes[i].pitch == pitch && std::fabs(clip->notes[i].startBeats - col) < 1e-6)
-      {
-         clip->notes.erase(clip->notes.begin() + i);
-         return;
-      }
+      mEditDragNote = index;
+      mEditDragResize = rightEdge;
+      mEditFreshNote = false;
+      return;
    }
+
+   // Tap on empty space: paint a new 1-beat note and let the drag extend it.
+   float gridX = 0, gridY = 0, cellW = 0;
+   int cols = 0, rows = 0;
+   if (!EditorGridGeometry(gridX, gridY, cellW, cols, rows))
+      return;
+   double beat = SnapBeat((x - gridX) / cellW);
+   int row = (int)std::floor((y - gridY) / kEditorCellH);
+   int pitch = EditorRowPitch(row);
+   if (beat < 0 || row < 0 || row >= rows || pitch < 0 || pitch > 127)
+      return;
+   double clipBeats = clip->lengthBars * BeatsPerBar();
+   if (beat >= clipBeats)
+      return;
    PlaylistNoteEvent note;
    note.pitch = pitch;
-   note.startBeats = col;
+   note.startBeats = std::min(beat, clipBeats - 0.25);
    note.lengthBeats = 1.0;
    note.velocity = 100;
    clip->notes.push_back(note);
+   mEditDragNote = (int)clip->notes.size() - 1;
+   mEditDragResize = true;
+   mEditFreshNote = true;
+}
+
+void Playlist::DragEditorNote(float x, float y)
+{
+   PlaylistClip* clip = SelectedClip();
+   if (clip == nullptr || clip->type != PlaylistClipType::Note)
+      return;
+   if (mEditDragNote < 0 || mEditDragNote >= (int)clip->notes.size())
+      return;
+   if (std::fabs(x - mEditPressX) > 8 || std::fabs(y - mEditPressY) > 8)
+      mEditMoved = true;
+   if (!mEditMoved)
+      return;
+
+   float gridX = 0, gridY = 0, cellW = 0;
+   int cols = 0, rows = 0;
+   if (!EditorGridGeometry(gridX, gridY, cellW, cols, rows) || cellW <= 0)
+      return;
+   double clipBeats = clip->lengthBars * BeatsPerBar();
+   PlaylistNoteEvent& note = clip->notes[mEditDragNote];
+   if (mEditDragResize)
+   {
+      double endBeat = SnapBeat((x - gridX) / cellW);
+      note.lengthBeats = std::max(0.25, std::min(endBeat, clipBeats) - note.startBeats);
+   }
+   else
+   {
+      double beat = SnapBeat((x - gridX) / cellW);
+      int row = (int)std::floor((y - gridY) / kEditorCellH);
+      int pitch = EditorRowPitch(row);
+      if (row >= 0 && row < rows && pitch >= 0 && pitch <= 127)
+         note.pitch = pitch;
+      note.startBeats = std::max(0.0, std::min(beat, clipBeats - 0.25));
+      if (note.startBeats + note.lengthBeats > clipBeats)
+         note.lengthBeats = std::max(0.25, clipBeats - note.startBeats);
+   }
+}
+
+void Playlist::ReleaseEditorNote(float x, float y)
+{
+   (void)x;
+   (void)y;
+   PlaylistClip* clip = SelectedClip();
+   // A tap (press + release without moving) on an existing note deletes it.
+   // Taps on empty space already painted a note on press, so keep it.
+   if (!mEditMoved && !mEditFreshNote && mEditDragNote >= 0 && clip != nullptr && clip->type == PlaylistClipType::Note && mEditDragNote < (int)clip->notes.size())
+      clip->notes.erase(clip->notes.begin() + mEditDragNote);
+   mEditDragNote = -1;
+   mEditMoved = false;
+   mEditFreshNote = false;
 }
 
 void Playlist::ToggleAutomationPoint(int col, int row)
@@ -1221,32 +1373,52 @@ void Playlist::DrawEditor()
 
 void Playlist::DrawNoteEditor(ofRectangle editor, const PlaylistClip& clip)
 {
-   int cols = EditorCols();
-   float cellW = editor.width / cols;
-   for (int row = 0; row < kEditorRows; ++row)
+   float gridX = 0, gridY = 0, cellW = 0;
+   int cols = 0, rows = 0;
+   if (!EditorGridGeometry(gridX, gridY, cellW, cols, rows))
+      return;
+   // Piano keys on the left: black keys dark, C notes labeled.
+   for (int row = 0; row < rows; ++row)
+   {
+      int pitch = EditorRowPitch(row);
+      float ky = gridY + row * kEditorCellH;
+      ofFill();
+      if (IsBlackKey(pitch))
+         ofSetColor(40, 40, 40, 255);
+      else
+         ofSetColor(210, 210, 210, 255);
+      ofRect(editor.x, ky, kPianoKeysWidth, kEditorCellH);
+      if (pitch % 12 == 0)
+      {
+         ofSetColor(30, 30, 30, 255);
+         DrawTextNormal("C" + ofToString(pitch / 12 - 1), editor.x + 4, ky + 11);
+      }
+   }
+   // Beat grid.
+   for (int row = 0; row < rows; ++row)
    {
       for (int col = 0; col < cols; ++col)
       {
-         float cx = editor.x + col * cellW;
-         float cy = editor.y + 14 + row * kEditorCellH;
+         float cx = gridX + col * cellW;
+         float cy = gridY + row * kEditorCellH;
          ofNoFill();
-         ofSetColor(255, 255, 255, 30);
+         ofSetColor(255, 255, 255, (col % 4 == 0) ? 60 : 30);
          ofRect(cx, cy, cellW, kEditorCellH);
       }
    }
+   // Notes as bars with their true lengths.
    ofFill();
    ofSetColor(120, 220, 255, 220);
    for (const auto& note : clip.notes)
    {
-      int row = (kEditorRows - 1) - (note.pitch - (mEditOctave + 1) * 12);
-      int col = (int)std::floor(note.startBeats + 0.5);
-      if (row < 0 || row >= kEditorRows || col < 0 || col >= cols)
+      int row = (rows - 1) - (note.pitch - (mEditOctave + 1) * 12);
+      if (row < 0 || row >= rows || note.startBeats >= cols)
          continue;
-      float noteWidth = cellW * (float)std::min(note.lengthBeats, (double)(cols - col));
-      ofRect(editor.x + col * cellW + 1, editor.y + 14 + row * kEditorCellH + 1, noteWidth - 2, kEditorCellH - 2);
+      float noteWidth = cellW * (float)std::min(note.lengthBeats, (double)(cols)-note.startBeats);
+      ofRect(gridX + (float)note.startBeats * cellW + 1, gridY + row * kEditorCellH + 1, noteWidth - 2, kEditorCellH - 2);
    }
    ofSetColor(255, 255, 255, 200);
-   DrawTextNormal("octave " + ofToString(mEditOctave) + "  (tap to toggle, 1 beat each)", editor.x + 4, editor.y + 12);
+   DrawTextNormal("octave " + ofToString(mEditOctave) + "  (tap: add/delete, drag: move/resize)", editor.x + 4, editor.y + 12);
 
    if (!clip.reference.empty() && TheSynth->FindModule(clip.reference) == nullptr)
    {
@@ -1334,7 +1506,7 @@ void Playlist::GetModuleDimensions(float& width, float& height)
    }
    else
    {
-      height = EditorTop() + kEditorRows * kEditorCellH + 16 + kTimelineMargin;
+      height = EditorTop() + EditorRowCount() * kEditorCellH + 16 + kTimelineMargin;
       if (mCaptureArmed)
          height += 14;
    }
@@ -1359,13 +1531,14 @@ void Playlist::OnClicked(float x, float y, bool right)
          return;
       if (IsNoteClipSelected())
       {
-         ofRectangle editor = EditorRect();
-         int cols = EditorCols();
-         float cellW = editor.width / cols;
-         int col = (int)std::floor((x - editor.x) / cellW);
-         int row = (int)std::floor((y - editor.y - 14) / kEditorCellH);
-         if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
-            ToggleEditorNote(col, row);
+         // Taps on the piano keys do nothing; taps/drags on the grid edit.
+         float gridX = 0, gridY = 0, cellW = 0;
+         int cols = 0, rows = 0;
+         if (EditorGridGeometry(gridX, gridY, cellW, cols, rows) && x >= gridX)
+            PressEditorNote(x, y);
+         mDragClipId = -1;
+         mDragMode = DragMode::None;
+         return;
       }
       else if (IsAutomationClipSelected())
       {
@@ -1376,6 +1549,9 @@ void Playlist::OnClicked(float x, float y, bool right)
          int row = (int)std::floor((y - editor.y - 14) / kEditorCellH);
          if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
             ToggleAutomationPoint(col, row);
+         mDragClipId = -1;
+         mDragMode = DragMode::None;
+         return;
       }
       // Audio editor taps do nothing.
       mDragClipId = -1;
@@ -1437,6 +1613,12 @@ bool Playlist::MouseMoved(float x, float y)
    // The base implementation drives slider drags and hovers.
    IDrawableModule::MouseMoved(x, y);
 
+   if (mEditDragNote >= 0 && mView == View::Editor)
+   {
+      DragEditorNote(x, y);
+      return true;
+   }
+
    if (mDragClipId < 0 || mView != View::Timeline)
       return false;
 
@@ -1473,6 +1655,9 @@ void Playlist::MouseReleased()
 {
    // The base implementation releases buttons and sliders.
    IDrawableModule::MouseReleased();
+
+   if (mEditDragNote >= 0)
+      ReleaseEditorNote(mEditPressX, mEditPressY);
 
    mDragClipId = -1;
    mDragMode = DragMode::None;
@@ -1605,7 +1790,7 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
    }
    if (button == mOctUpButton)
    {
-      mEditOctave = std::min(8, mEditOctave + 1);
+      mEditOctave = std::min(7, mEditOctave + 1);
       return;
    }
    if (button == mLoadAudioButton)

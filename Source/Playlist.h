@@ -148,11 +148,18 @@ private:
    float EditorTop() const;
    ofRectangle EditorRect();
    int EditorCols() const;
+   int EditorRowCount() const;
    double BeatsPerBar() const;
    const char* KindName(PlaylistClipType type) const;
    void CycleLaneKind();
-   void ToggleEditorNote(int col, int row);
    void ToggleAutomationPoint(int col, int row);
+   int EditorRowPitch(int row) const;
+   bool EditorGridGeometry(float& gridX, float& gridY, float& cellW, int& cols, int& rows) const;
+   ofRectangle EditorNoteRect(const PlaylistNoteEvent& note, float gridX, float gridY, float cellW) const;
+   int FindEditorNote(float x, float y, bool& outRightEdge) const;
+   void PressEditorNote(float x, float y);
+   void DragEditorNote(float x, float y);
+   void ReleaseEditorNote(float x, float y);
    void SyncLaneNameEntry();
    void LoadAudioFileForSelectedClip();
    void EnsureAudioLoaded();
@@ -206,6 +213,13 @@ private:
    double mPressStartBar{ 0 };
    double mPressLengthBars{ 1 };
    int mPressLaneId{ -1 };
+   // Piano-roll editor drag state (indices into the selected clip's notes).
+   int mEditDragNote{ -1 };
+   bool mEditDragResize{ false };
+   bool mEditFreshNote{ false };
+   float mEditPressX{ 0 };
+   float mEditPressY{ 0 };
+   bool mEditMoved{ false };
 
    bool mAudioPollerAdded{ false };
    std::map<int, AdditionalNoteCable*> mLaneNoteCables; //keyed by lane id
