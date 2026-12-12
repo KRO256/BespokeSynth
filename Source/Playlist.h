@@ -35,6 +35,7 @@
 #include "INoteSource.h"
 #include "INoteReceiver.h"
 #include "IAudioPoller.h"
+#include "PatchCableSource.h"
 #include "readerwriterqueue.h"
 
 class Playlist : public IDrawableModule, public INoteSource, public INoteReceiver, public ITimeListener, public IAudioPoller, public IButtonListener, public IFloatSliderListener, public IIntSliderListener
@@ -74,7 +75,10 @@ public:
 
    void SaveState(FileStreamOut& out) override;
    void LoadState(FileStreamIn& in, int rev) override;
-   int GetModuleSaveStateRev() const override { return 1; }
+   int GetModuleSaveStateRev() const override { return 2; }
+
+   bool ShouldSuppressAutomaticOutputCable() override { return true; }
+   bool ShouldSavePatchCableSources() const override { return false; }
 
    bool IsEnabled() const override { return true; }
 
@@ -106,7 +110,11 @@ private:
    const PlaylistClip* ClipAt(float x, float y);
    bool IsNoteClipSelected() const;
    bool IsSnapshotClipSelected() const;
+   bool IsAutomationClipSelected() const;
    PlaylistClip* SelectedClip();
+   void SyncAutomationCables();
+   int CountAutomationTracks() const;
+   int AutomationTrackGridIndex(int automationTrack) const;
    void LayoutControls();
    float ControlsBottom() const;
    float EditorTop() const;
@@ -114,9 +122,12 @@ private:
    int EditorCols() const;
    double BeatsPerBar() const;
    void ToggleEditorNote(int col, int row);
+   void ToggleAutomationPoint(int col, int row);
    void DrainCaptureQueue();
    void RecordCapturedNote(const NoteMessage& note);
+   void CaptureAutomation();
    void ScheduleNoteClips(double windowStart, double windowEnd);
+   void OutputAutomation(double bar, double time);
    void FlushPendingOffs(double time);
    void SyncSnapshotEditor();
    void TriggerSnapshotClips();
@@ -143,12 +154,16 @@ private:
    ClickButton* mOctUpButton{ nullptr };
    Checkbox* mCaptureCheckbox{ nullptr };
    IntSlider* mSnapshotIndexSlider{ nullptr };
+   FloatSlider* mLearnSlider{ nullptr };
+   float mLearnValue{ 0 };
    int mSnapshotIndexEdit{ 0 };
    int mSnapshotSyncClipId{ -2 };
    bool mCaptureArmed{ false };
    bool mAudioPollerAdded{ false };
    int mEditOctave{ 4 };
 
+   PatchCableSource* mNoteCable{ nullptr };
+   std::vector<PatchCableSource*> mAutomationCables;
    moodycamel::ReaderWriterQueue<NoteMessage> mCaptureQueue{ 256 };
 
    struct PendingNoteOff

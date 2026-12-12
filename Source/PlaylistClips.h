@@ -115,6 +115,41 @@ public:
       return beats / beatsPerBar;
    }
 
+   static bool AutomationPointEarlier(const PlaylistAutomationPoint& a, const PlaylistAutomationPoint& b)
+   {
+      return a.timeBeats < b.timeBeats;
+   }
+
+   static void SortAutomation(PlaylistClip& clip)
+   {
+      std::sort(clip.automation.begin(), clip.automation.end(), AutomationPointEarlier);
+   }
+
+   // Linear interpolation of an embedded automation curve at a beat offset.
+   // Returns false when the clip holds no points. Assumes points are sorted.
+   static bool EvaluateAutomation(const PlaylistClip& clip, double beat, float& valueOut)
+   {
+      if (clip.automation.empty())
+         return false;
+      if (beat <= clip.automation.front().timeBeats)
+      {
+         valueOut = clip.automation.front().value;
+         return true;
+      }
+      for (size_t i = 1; i < clip.automation.size(); ++i)
+      {
+         if (beat <= clip.automation[i].timeBeats)
+         {
+            double span = clip.automation[i].timeBeats - clip.automation[i - 1].timeBeats;
+            double t = (span > 0) ? (beat - clip.automation[i - 1].timeBeats) / span : 0;
+            valueOut = (float)(clip.automation[i - 1].value + t * (clip.automation[i].value - clip.automation[i - 1].value));
+            return true;
+         }
+      }
+      valueOut = clip.automation.back().value;
+      return true;
+   }
+
    static double WrapIntoLoop(double bar, int loopStart, double length)
    {
       double rel = std::fmod(bar - (double)loopStart, length);

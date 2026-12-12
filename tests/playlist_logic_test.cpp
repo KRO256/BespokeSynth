@@ -71,6 +71,24 @@ int main()
    Check(PlaylistGrid::IsBarTriggered(5.0, 4.0, 5.5, true, 8, 8), "degenerate loop falls back to raw");
    Check(!PlaylistGrid::IsBarTriggered(9.0, 4.0, 5.5, true, 8, 8), "degenerate loop raw miss");
 
+   // Automation curve evaluation.
+   {
+      PlaylistClip clip;
+      float value = -1;
+      Check(!PlaylistGrid::EvaluateAutomation(clip, 0.0, value), "empty automation has no value");
+      clip.automation.push_back(PlaylistAutomationPoint{ 0.0, 0.0f });
+      clip.automation.push_back(PlaylistAutomationPoint{ 4.0, 1.0f });
+      Check(PlaylistGrid::EvaluateAutomation(clip, 0.0, value) && value == 0.0f, "automation start");
+      Check(PlaylistGrid::EvaluateAutomation(clip, 2.0, value) && std::fabs(value - 0.5f) < 1e-5, "automation midpoint");
+      Check(PlaylistGrid::EvaluateAutomation(clip, 8.0, value) && value == 1.0f, "automation clamps at end");
+      Check(PlaylistGrid::EvaluateAutomation(clip, -2.0, value) && value == 0.0f, "automation clamps at start");
+      PlaylistClip unsorted;
+      unsorted.automation.push_back(PlaylistAutomationPoint{ 4.0, 1.0f });
+      unsorted.automation.push_back(PlaylistAutomationPoint{ 0.0, 0.0f });
+      PlaylistGrid::SortAutomation(unsorted);
+      Check(PlaylistGrid::EvaluateAutomation(unsorted, 2.0, value) && std::fabs(value - 0.5f) < 1e-5, "sorted automation interpolates");
+   }
+
    // Loop wrapping.
    grid.SetLoop(true, 4, 8);
    Check(grid.WrapBarForLoop(9.5) == 5.5, "loop wrap");

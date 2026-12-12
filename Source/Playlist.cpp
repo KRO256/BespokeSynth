@@ -27,6 +27,8 @@
 //
 
 #include "Playlist.h"
+#include "ControlRecorder.h"
+#include "LFO.h"
 #include "ModularSynth.h"
 #include "NoteCanvas.h"
 #include "Snapshots.h"
@@ -110,6 +112,12 @@ Playlist::~Playlist()
 void Playlist::CreateUIControls()
 {
    IDrawableModule::CreateUIControls();
+
+   // Explicit cable order, stable across save revisions:
+   // index 0 is always the note output, followed by one UIControl
+   // output per automation track (audio is appended in a later stage).
+   mNoteCable = new PatchCableSource(this, kConnectionType_Note);
+   AddPatchCableSource(mNoteCable);
    mPositionSlider = new FloatSlider(this, "position", 3, 3, mWidth - 6, 15, &mPlayheadBar, 0, mNumBars);
    mResetButton = new ClickButton(this, "reset", 3, 20);
    mLoopCheckbox = new Checkbox(this, "loop", -1, -1, &mLoopEnabled);
@@ -123,6 +131,7 @@ void Playlist::CreateUIControls()
    mLoopEndSlider = new IntSlider(this, "loop end", -1, -1, mWidth - 6, 15, &mLoopEnd, 0, mNumBars);
 
    mSnapshotIndexSlider = new IntSlider(this, "snap idx", -1, -1, mWidth - 6, 15, &mSnapshotIndexEdit, 0, 31);
+   mLearnSlider = new FloatSlider(this, "learn", -1, -1, 120, 15, &mLearnValue, 0, 1);
 
    mLoopCheckbox->PositionTo(mResetButton, kAnchor_Right_Padded);
    mDeleteButton->PositionTo(mLoopCheckbox, kAnchor_Right_Padded);
@@ -131,6 +140,8 @@ void Playlist::CreateUIControls()
    mCaptureCheckbox->PositionTo(mLinkButton, kAnchor_Right_Padded);
    mOctDownButton->PositionTo(mCaptureCheckbox, kAnchor_Right_Padded);
    mOctUpButton->PositionTo(mOctDownButton, kAnchor_Right_Padded);
+
+   SyncAutomationCables();
 }
 
 void Playlist::Init()
@@ -176,6 +187,7 @@ void Playlist::OnTransportAdvanced(float amount)
    mLastWindowEnd = windowEnd;
 
    ScheduleNoteClips(windowStart, windowEnd);
+   OutputAutomation(windowEnd, gTime);
 }
 
 void Playlist::ScheduleNoteClips(double windowStart, double windowEnd)
@@ -231,6 +243,7 @@ void Playlist::FlushPendingOffs(double time)
 void Playlist::Poll()
 {
    DrainCaptureQueue();
+   CaptureAutomation();
    SyncSnapshotEditor();
    TriggerSnapshotClips();
 }
@@ -239,6 +252,84 @@ bool Playlist::IsSnapshotClipSelected() const
 {
    const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
    return clip != nullptr && clip->type == PlaylistClipType::Snapshot;
+}
+
+bool Playlist::IsAutomationClipSelected() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   return clip != nullptr && clip->type == PlaylistClipType::Automation;
+}
+
+int Playlist::CountAutomationTracks() const
+{
+   int count = 0;
+   for (const auto& track : mGrid.GetTracks())
+   {
+      if (track.kind == PlaylistClipType::Automation)
+         ++count;
+   }
+   return count;
+}
+
+int Playlist::AutomationTrackGridIndex(int automationTrack) const
+{
+   int seen = 0;
+   for (const auto& track : mGrid.GetTracks())
+   {
+      if (track.kind == PlaylistClipType::Automation)
+      {
+         if (seen == automationTrack)
+            return track.index;
+         ++seen;
+      }
+   }
+   return -1;
+}
+
+void Playlist::SyncAutomationCables()
+{
+   int needed = CountAutomationTracks();
+   while ((int)mAutomationCables.size() < needed)
+   {
+      PatchCableSource* cable = new PatchCableSource(this, kConnectionType_UIControl);
+      cable->SetAllowMultipleTargets(true);
+      AddPatchCableSource(cable);
+      mAutomationCables.push_back(cable);
+   }
+}
+
+void Playlist::OutputAutomation(double bar, double time)
+{
+   double beatsPerBar = BeatsPerBar();
+   for (size_t t = 0; t < mAutomationCables.size(); ++t)
+   {
+      int gridTrack = AutomationTrackGridIndex((int)t);
+      if (gridTrack < 0)
+         continue;
+      if (gridTrack < (int)mGrid.GetTracks().size() && mGrid.GetTracks()[gridTrack].muted)
+         continue;
+      const PlaylistClip* active = nullptr;
+      for (const auto& clip : mGrid.GetClips())
+      {
+         if (clip.type == PlaylistClipType::Automation && clip.trackIndex == gridTrack && clip.ContainsBar(bar))
+            active = &clip; //last match wins
+      }
+      if (active == nullptr)
+         continue;
+      float value = 0;
+      if (!PlaylistGrid::EvaluateAutomation(*active, (bar - active->startBar) * beatsPerBar, value))
+         continue;
+      for (auto* cable : mAutomationCables[t]->GetPatchCables())
+      {
+         IUIControl* target = dynamic_cast<IUIControl*>(cable->GetTarget());
+         if (target == nullptr)
+            continue;
+         if (target->ModulatorUsesLiteralValue())
+            target->SetValue(value, time);
+         else
+            target->SetValue(target->GetValueForMidiCC(value), time);
+      }
+   }
 }
 
 void Playlist::SyncSnapshotEditor()
@@ -368,6 +459,8 @@ float Playlist::ControlsBottom() const
    float bottom = 37;
    if (IsSnapshotClipSelected())
       bottom += 17;
+   if (IsAutomationClipSelected())
+      bottom += 17;
    if (mLoopEnabled)
       bottom += 34;
    return bottom;
@@ -381,6 +474,13 @@ void Playlist::LayoutControls()
    if (showSnapshot)
    {
       mSnapshotIndexSlider->SetPosition(3, y);
+      y += 17;
+   }
+   bool showLearn = IsAutomationClipSelected();
+   mLearnSlider->SetShowing(showLearn);
+   if (showLearn)
+   {
+      mLearnSlider->SetPosition(3, y);
       y += 17;
    }
    mLoopStartSlider->SetShowing(mLoopEnabled);
@@ -457,7 +557,7 @@ float Playlist::EditorTop() const
 
 ofRectangle Playlist::EditorRect()
 {
-   if (!IsNoteClipSelected() && !IsSnapshotClipSelected())
+   if (!IsNoteClipSelected() && !IsSnapshotClipSelected() && !IsAutomationClipSelected())
       return ofRectangle(0, 0, 0, 0);
    return ofRectangle(kTimelineMargin, EditorTop(), mWidth - kTimelineMargin * 2, kEditorRows * kEditorCellH + 16);
 }
@@ -496,6 +596,58 @@ void Playlist::ToggleEditorNote(int col, int row)
    clip->notes.push_back(note);
 }
 
+void Playlist::CaptureAutomation()
+{
+   if (!mCaptureArmed || !IsAutomationClipSelected())
+      return;
+   PlaylistClip* clip = SelectedClip();
+   if (clip == nullptr)
+      return;
+   double beatsPerBar = BeatsPerBar();
+   double nowBar = TheTransport->GetMeasureTime(gTime);
+   double beat = (nowBar - clip->startBar) * beatsPerBar;
+   double clipBeats = clip->lengthBars * beatsPerBar;
+   if (beat < 0 || beat >= clipBeats)
+      return; //outside the armed clip
+   double quantized = std::floor(beat * 4 + 0.5) / 4;
+   for (auto& point : clip->automation)
+   {
+      if (std::fabs(point.timeBeats - quantized) < 1e-6)
+      {
+         point.value = mLearnValue;
+         return;
+      }
+   }
+   PlaylistAutomationPoint captured;
+   captured.timeBeats = quantized;
+   captured.value = mLearnValue;
+   clip->automation.push_back(captured);
+   PlaylistGrid::SortAutomation(*clip);
+}
+
+void Playlist::ToggleAutomationPoint(int col, int row)
+{
+   PlaylistClip* clip = SelectedClip();
+   if (clip == nullptr || clip->type != PlaylistClipType::Automation)
+      return;
+   if (col < 0 || row < 0 || row >= kEditorRows)
+      return;
+   float value = 1.0f - (float)row / (kEditorRows - 1);
+   for (size_t i = 0; i < clip->automation.size(); ++i)
+   {
+      if (std::fabs(clip->automation[i].timeBeats - col) < 1e-6)
+      {
+         clip->automation.erase(clip->automation.begin() + i);
+         return;
+      }
+   }
+   PlaylistAutomationPoint point;
+   point.timeBeats = col;
+   point.value = value;
+   clip->automation.push_back(point);
+   PlaylistGrid::SortAutomation(*clip);
+}
+
 void Playlist::DrawModule()
 {
    if (Minimized())
@@ -520,6 +672,7 @@ void Playlist::DrawModule()
    mOctDownButton->Draw();
    mOctUpButton->Draw();
    mSnapshotIndexSlider->Draw();
+   mLearnSlider->Draw();
    mLoopStartSlider->Draw();
    mLoopEndSlider->Draw();
 
@@ -591,6 +744,20 @@ void Playlist::DrawModule()
             ofRect(nx - 1, ny - 1, 3, 3);
          }
       }
+
+      // Embedded automation preview curve.
+      if (clip.type == PlaylistClipType::Automation && clip.lengthBars > 0 && clip.automation.size() >= 2)
+      {
+         ofSetColor(120, 255, 160, 220);
+         for (size_t i = 1; i < clip.automation.size(); ++i)
+         {
+            float x1 = rect.x + (float)(clip.automation[i - 1].timeBeats / beatsPerBar / clip.lengthBars) * rect.width;
+            float y1 = rect.y + rect.height - 3 - clip.automation[i - 1].value * (rect.height - 6);
+            float x2 = rect.x + (float)(clip.automation[i].timeBeats / beatsPerBar / clip.lengthBars) * rect.width;
+            float y2 = rect.y + rect.height - 3 - clip.automation[i].value * (rect.height - 6);
+            ofLine(x1, y1, x2, y2);
+         }
+      }
    }
 
    // Playhead.
@@ -604,8 +771,8 @@ void Playlist::DrawModule()
       ofLine(x, timeline.y - 2, x, timeline.y + timeline.height + 2);
    }
 
-   // Editor area for the selected note or snapshot clip.
-   if (IsNoteClipSelected() || IsSnapshotClipSelected())
+   // Editor area for the selected note, snapshot, or automation clip.
+   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected())
    {
       ofRectangle editor = EditorRect();
       ofFill();
@@ -677,8 +844,56 @@ void Playlist::DrawModule()
    if (mCaptureArmed)
    {
       ofSetColor(255, 80, 80);
-      bool editorShown = IsNoteClipSelected() || IsSnapshotClipSelected();
-      DrawTextNormal("recording into selected note clip...", kTimelineMargin, EditorTop() + (editorShown ? EditorRect().height + 4 : 0));
+      bool editorShown = IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected();
+      DrawTextNormal("recording into selected clip...", kTimelineMargin, EditorTop() + (editorShown ? EditorRect().height + 4 : 0));
+   }
+
+   // Curve editor for the selected automation clip.
+   if (IsAutomationClipSelected())
+   {
+      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+      ofRectangle editor = EditorRect();
+      int cols = EditorCols();
+      float cellW = editor.width / cols;
+      for (int row = 0; row < kEditorRows; ++row)
+      {
+         for (int col = 0; col < cols; ++col)
+         {
+            float cx = editor.x + col * cellW;
+            float cy = editor.y + 14 + row * kEditorCellH;
+            ofNoFill();
+            ofSetColor(255, 255, 255, 30);
+            ofRect(cx, cy, cellW, kEditorCellH);
+         }
+      }
+      ofSetColor(255, 255, 255, 200);
+      DrawTextNormal("tap to set 0..1 (rec + learn slider captures live)", editor.x + 4, editor.y + 12);
+
+      ofFill();
+      ofSetColor(120, 255, 160, 220);
+      if (clip->automation.size() == 1)
+      {
+         float px = editor.x + (float)clip->automation[0].timeBeats * cellW;
+         float py = editor.y + 14 + (1.0f - clip->automation[0].value) * (kEditorRows * kEditorCellH);
+         ofRect(px - 2, py - 2, 5, 5);
+      }
+      else
+      {
+         for (size_t i = 1; i < clip->automation.size(); ++i)
+         {
+            float x1 = editor.x + (float)clip->automation[i - 1].timeBeats * cellW;
+            float y1 = editor.y + 14 + (1.0f - clip->automation[i - 1].value) * (kEditorRows * kEditorCellH);
+            float x2 = editor.x + (float)clip->automation[i].timeBeats * cellW;
+            float y2 = editor.y + 14 + (1.0f - clip->automation[i].value) * (kEditorRows * kEditorCellH);
+            ofLine(x1, y1, x2, y2);
+         }
+         for (const auto& point : clip->automation)
+         {
+            float px = editor.x + (float)point.timeBeats * cellW;
+            float py = editor.y + 14 + (1.0f - point.value) * (kEditorRows * kEditorCellH);
+            ofRect(px - 2, py - 2, 5, 5);
+         }
+      }
    }
 }
 
@@ -686,7 +901,7 @@ void Playlist::GetModuleDimensions(float& width, float& height)
 {
    width = mWidth;
    height = TimelineTop() + TimelineHeight() + kTimelineMargin;
-   if (IsNoteClipSelected() || IsSnapshotClipSelected())
+   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected())
       height = EditorTop() + kEditorRows * kEditorCellH + 16 + kTimelineMargin;
    if (mCaptureArmed)
       height += 14;
@@ -697,9 +912,9 @@ void Playlist::OnClicked(float x, float y, bool right)
    if (right)
       return;
 
-   // Piano-roll editor first (note clips). Taps in the snapshot info
-   // panel do nothing.
-   if ((IsNoteClipSelected() || IsSnapshotClipSelected()) && EditorRect().contains(x, y))
+   // Editors first (note piano roll, automation curve; snapshot taps
+   // in the info panel do nothing).
+   if ((IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected()) && EditorRect().contains(x, y))
    {
       if (IsNoteClipSelected())
       {
@@ -710,6 +925,16 @@ void Playlist::OnClicked(float x, float y, bool right)
          int row = (int)std::floor((y - editor.y - 14) / kEditorCellH);
          if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
             ToggleEditorNote(col, row);
+      }
+      else if (IsAutomationClipSelected())
+      {
+         ofRectangle editor = EditorRect();
+         int cols = EditorCols();
+         float cellW = editor.width / cols;
+         int col = (int)std::floor((x - editor.x) / cellW);
+         int row = (int)std::floor((y - editor.y - 14) / kEditorCellH);
+         if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
+            ToggleAutomationPoint(col, row);
       }
       mDragClipId = -1;
       mDragMode = DragMode::None;
@@ -836,8 +1061,17 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
          names = TheSynth->GetModuleNames<NoteCanvas*>();
       else if (clip->type == PlaylistClipType::Snapshot)
          names = TheSynth->GetModuleNames<Snapshots*>();
+      else if (clip->type == PlaylistClipType::Automation)
+      {
+         std::vector<std::string> recorders = TheSynth->GetModuleNames<ControlRecorder*>();
+         std::vector<std::string> lfos = TheSynth->GetModuleNames<LFO*>();
+         names.insert(names.end(), recorders.begin(), recorders.end());
+         names.insert(names.end(), lfos.begin(), lfos.end());
+      }
       else
+      {
          return;
+      }
       if (names.empty())
       {
          clip->reference.clear();
@@ -927,6 +1161,13 @@ void Playlist::SaveState(FileStreamOut& out)
    out << mLoopEnd;
    out << mNumBars;
    out << mGrid.ToText();
+
+   // Explicit cable persistence (base class saving is suppressed so the
+   // dynamic automation cable count stays aligned with the grid).
+   mNoteCable->SaveState(out);
+   out << (int)mAutomationCables.size();
+   for (auto* cable : mAutomationCables)
+      cable->SaveState(out);
 }
 
 void Playlist::LoadState(FileStreamIn& in, int rev)
@@ -949,6 +1190,28 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
       mGrid.SetNumBars(mNumBars);
       mGrid.SetLoop(mLoopEnabled, mLoopStart, mLoopEnd);
    }
+   SyncAutomationCables();
+
+   if (rev >= 2)
+   {
+      mNoteCable->LoadState(in);
+      int numAutomationCables = 0;
+      in >> numAutomationCables;
+      PatchCableSource* dummy = nullptr;
+      for (int i = 0; i < numAutomationCables; ++i)
+      {
+         if (i < (int)mAutomationCables.size())
+            mAutomationCables[i]->LoadState(in);
+         else
+         {
+            if (dummy == nullptr)
+               dummy = new PatchCableSource(this, kConnectionType_Special);
+            dummy->LoadState(in);
+         }
+      }
+   }
+   // rev 0/1 saves predate explicit cables: the base class already
+   // restored the note output above, automation cables stay unpatched.
    mSelectedClipId = -1;
    mDragClipId = -1;
    mDragMode = DragMode::None;
