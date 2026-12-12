@@ -35,10 +35,16 @@
 #include "INoteSource.h"
 #include "INoteReceiver.h"
 #include "IAudioPoller.h"
+#include "IAudioSource.h"
 #include "PatchCableSource.h"
 #include "readerwriterqueue.h"
 
-class Playlist : public IDrawableModule, public INoteSource, public INoteReceiver, public ITimeListener, public IAudioPoller, public IButtonListener, public IFloatSliderListener, public IIntSliderListener
+#include <map>
+#include <set>
+
+class Sample;
+
+class Playlist : public IDrawableModule, public INoteSource, public INoteReceiver, public IAudioSource, public ITimeListener, public IAudioPoller, public IButtonListener, public IFloatSliderListener, public IIntSliderListener
 {
 public:
    Playlist();
@@ -50,6 +56,11 @@ public:
 
    void CreateUIControls() override;
    void Init() override;
+
+   //IAudioSource
+   void Process(double time) override;
+   int GetNumTargets() override { return (int)GetPatchCableSources().size(); }
+   void SetEnabled(bool enabled) override { mEnabled = enabled; }
 
    //INoteReceiver (reference capture input)
    void PlayNote(NoteMessage note) override;
@@ -75,7 +86,7 @@ public:
 
    void SaveState(FileStreamOut& out) override;
    void LoadState(FileStreamIn& in, int rev) override;
-   int GetModuleSaveStateRev() const override { return 2; }
+   int GetModuleSaveStateRev() const override { return 3; }
 
    bool ShouldSuppressAutomaticOutputCable() override { return true; }
    bool ShouldSavePatchCableSources() const override { return false; }
@@ -111,7 +122,9 @@ private:
    bool IsNoteClipSelected() const;
    bool IsSnapshotClipSelected() const;
    bool IsAutomationClipSelected() const;
+   bool IsAudioClipSelected() const;
    PlaylistClip* SelectedClip();
+   int AudioCableIndex() const { return 1 + (int)mAutomationCables.size(); }
    void SyncAutomationCables();
    int CountAutomationTracks() const;
    int AutomationTrackGridIndex(int automationTrack) const;
@@ -123,6 +136,9 @@ private:
    double BeatsPerBar() const;
    void ToggleEditorNote(int col, int row);
    void ToggleAutomationPoint(int col, int row);
+   void LoadAudioFileForSelectedClip();
+   void EnsureAudioLoaded();
+   void ClearAudioSamples();
    void DrainCaptureQueue();
    void RecordCapturedNote(const NoteMessage& note);
    void CaptureAutomation();
@@ -164,6 +180,11 @@ private:
 
    PatchCableSource* mNoteCable{ nullptr };
    std::vector<PatchCableSource*> mAutomationCables;
+   PatchCableSource* mAudioCable{ nullptr };
+   std::map<int, Sample*> mAudioSamples;
+   std::set<std::string> mMissingAudioPaths;
+   double mLastAudioPreStart{ 0 };
+   ClickButton* mLoadAudioButton{ nullptr };
    moodycamel::ReaderWriterQueue<NoteMessage> mCaptureQueue{ 256 };
 
    struct PendingNoteOff

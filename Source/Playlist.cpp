@@ -28,9 +28,12 @@
 
 #include "Playlist.h"
 #include "ControlRecorder.h"
+#include "IAudioReceiver.h"
 #include "LFO.h"
 #include "ModularSynth.h"
 #include "NoteCanvas.h"
+#include "Sample.h"
+#include "SaveTarget.h"
 #include "Snapshots.h"
 #include "SynthGlobals.h"
 #include "ofxJSONElement.h"
@@ -107,6 +110,16 @@ Playlist::~Playlist()
       TheTransport->RemoveListener(this);
    if (mAudioPollerAdded)
       TheTransport->RemoveAudioPoller(this);
+   ClearAudioSamples();
+}
+
+void Playlist::ClearAudioSamples()
+{
+   for (auto& entry : mAudioSamples)
+      delete entry.second;
+   mAudioSamples.clear();
+   mMissingAudioPaths.clear();
+   mLastAudioPreStart = 0;
 }
 
 void Playlist::CreateUIControls()
@@ -132,6 +145,7 @@ void Playlist::CreateUIControls()
 
    mSnapshotIndexSlider = new IntSlider(this, "snap idx", -1, -1, mWidth - 6, 15, &mSnapshotIndexEdit, 0, 31);
    mLearnSlider = new FloatSlider(this, "learn", -1, -1, 120, 15, &mLearnValue, 0, 1);
+   mLoadAudioButton = new ClickButton(this, "load", -1, -1);
 
    mLoopCheckbox->PositionTo(mResetButton, kAnchor_Right_Padded);
    mDeleteButton->PositionTo(mLoopCheckbox, kAnchor_Right_Padded);
@@ -142,6 +156,11 @@ void Playlist::CreateUIControls()
    mOctUpButton->PositionTo(mOctDownButton, kAnchor_Right_Padded);
 
    SyncAutomationCables();
+
+   // The audio cable is always last so note output stays at index 0
+   // across save revisions.
+   mAudioCable = new PatchCableSource(this, kConnectionType_Audio);
+   AddPatchCableSource(mAudioCable);
 }
 
 void Playlist::Init()
@@ -244,8 +263,85 @@ void Playlist::Poll()
 {
    DrainCaptureQueue();
    CaptureAutomation();
+   EnsureAudioLoaded();
    SyncSnapshotEditor();
    TriggerSnapshotClips();
+}
+
+void Playlist::Process(double time)
+{
+   IAudioReceiver* target = GetTarget(AudioCableIndex());
+   if (!mEnabled || target == nullptr)
+      return;
+
+   int bufferSize = target->GetBuffer()->BufferSize();
+   double msPerBar = TheTransport->MsPerBar();
+   if (!(msPerBar > 0) || bufferSize <= 0)
+      return;
+   double amount = bufferSize * gInvSampleRateMs / msPerBar;
+   double postEnd = TheTransport->GetMeasureTime(time);
+   double preStart = postEnd - amount;
+
+   if (preStart < mLastAudioPreStart - 1e-6 || preStart > mLastAudioPreStart + amount * 1.5 + 1e-6)
+   {
+      // Transport jumped (reset, loop wrap, scrub): stop everything so
+      // clips re-arm from their new positions below.
+      for (auto& entry : mAudioSamples)
+         entry.second->Reset();
+   }
+   mLastAudioPreStart = preStart;
+
+   double beatsPerBar = BeatsPerBar();
+   double tempo = TheTransport->GetTempo();
+   double secPerBeat = 60.0 / std::max(1.0, tempo);
+   double blockStartMs = time - bufferSize * gInvSampleRateMs;
+   int targetChans = target->GetBuffer()->NumActiveChannels();
+
+   bool wroteViz = false;
+
+   for (const auto& clip : mGrid.GetClips())
+   {
+      if (clip.type != PlaylistClipType::Audio)
+         continue;
+      if (clip.trackIndex >= 0 && clip.trackIndex < (int)mGrid.GetTracks().size() && mGrid.GetTracks()[clip.trackIndex].muted)
+         continue;
+      auto it = mAudioSamples.find(clip.id);
+      if (it == mAudioSamples.end() || it->second == nullptr)
+         continue;
+      Sample* sample = it->second;
+
+      double clipStart = clip.startBar;
+      double clipEnd = clip.startBar + clip.lengthBars;
+      if (preStart >= clipEnd || preStart + amount <= clipStart)
+      {
+         if (sample->IsPlaying())
+            sample->Reset();
+         continue;
+      }
+
+      double startSampleIdx = (clipStart - preStart) / amount * bufferSize;
+      bool startsInBlock = startSampleIdx >= 0 && startSampleIdx < bufferSize;
+      if (startsInBlock || !sample->IsPlaying())
+      {
+         double offsetBeats = std::max(0.0, preStart - clipStart) * beatsPerBar;
+         double offsetSamples = offsetBeats * secPerBeat * sample->GetOriginalSampleRate();
+         double stopSamples = clip.lengthBars * beatsPerBar * secPerBeat * sample->GetOriginalSampleRate();
+         double eventMs = blockStartMs + std::max(0.0, startSampleIdx) * gInvSampleRateMs;
+         sample->Play(eventMs, 1.0f, (int)offsetSamples, (int)stopSamples);
+      }
+
+      gWorkChannelBuffer.SetNumActiveChannels(2);
+      if (!sample->ConsumeData(time, &gWorkChannelBuffer, bufferSize, true))
+         continue;
+      for (int ch = 0; ch < 2; ++ch)
+      {
+         int targetCh = std::min(ch, std::max(0, targetChans - 1));
+         Add(target->GetBuffer()->GetChannel(targetCh), gWorkChannelBuffer.GetChannel(ch), bufferSize);
+         if (!wroteViz)
+            GetVizBuffer()->WriteChunk(gWorkChannelBuffer.GetChannel(ch), bufferSize, ch);
+      }
+      wroteViz = true;
+   }
 }
 
 bool Playlist::IsSnapshotClipSelected() const
@@ -258,6 +354,12 @@ bool Playlist::IsAutomationClipSelected() const
 {
    const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
    return clip != nullptr && clip->type == PlaylistClipType::Automation;
+}
+
+bool Playlist::IsAudioClipSelected() const
+{
+   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+   return clip != nullptr && clip->type == PlaylistClipType::Audio;
 }
 
 int Playlist::CountAutomationTracks() const
@@ -288,6 +390,9 @@ int Playlist::AutomationTrackGridIndex(int automationTrack) const
 
 void Playlist::SyncAutomationCables()
 {
+   // Keep the audio cable last: detach it while appending, then reattach.
+   if (mAudioCable != nullptr)
+      RemovePatchCableSource(mAudioCable);
    int needed = CountAutomationTracks();
    while ((int)mAutomationCables.size() < needed)
    {
@@ -296,6 +401,8 @@ void Playlist::SyncAutomationCables()
       AddPatchCableSource(cable);
       mAutomationCables.push_back(cable);
    }
+   if (mAudioCable != nullptr)
+      AddPatchCableSource(mAudioCable);
 }
 
 void Playlist::OutputAutomation(double bar, double time)
@@ -461,6 +568,8 @@ float Playlist::ControlsBottom() const
       bottom += 17;
    if (IsAutomationClipSelected())
       bottom += 17;
+   if (IsAudioClipSelected())
+      bottom += 17;
    if (mLoopEnabled)
       bottom += 34;
    return bottom;
@@ -481,6 +590,13 @@ void Playlist::LayoutControls()
    if (showLearn)
    {
       mLearnSlider->SetPosition(3, y);
+      y += 17;
+   }
+   bool showLoad = IsAudioClipSelected();
+   mLoadAudioButton->SetShowing(showLoad);
+   if (showLoad)
+   {
+      mLoadAudioButton->SetPosition(3, y);
       y += 17;
    }
    mLoopStartSlider->SetShowing(mLoopEnabled);
@@ -557,7 +673,7 @@ float Playlist::EditorTop() const
 
 ofRectangle Playlist::EditorRect()
 {
-   if (!IsNoteClipSelected() && !IsSnapshotClipSelected() && !IsAutomationClipSelected())
+   if (!IsNoteClipSelected() && !IsSnapshotClipSelected() && !IsAutomationClipSelected() && !IsAudioClipSelected())
       return ofRectangle(0, 0, 0, 0);
    return ofRectangle(kTimelineMargin, EditorTop(), mWidth - kTimelineMargin * 2, kEditorRows * kEditorCellH + 16);
 }
@@ -625,6 +741,63 @@ void Playlist::CaptureAutomation()
    PlaylistGrid::SortAutomation(*clip);
 }
 
+void Playlist::LoadAudioFileForSelectedClip()
+{
+   PlaylistClip* clip = SelectedClip();
+   if (clip == nullptr || clip->type != PlaylistClipType::Audio)
+      return;
+   int clipId = clip->id;
+   auto filePattern = TheSynth->GetAudioFormatManager().getWildcardForAllFormats();
+   if (juce::File::areFileNamesCaseSensitive())
+      filePattern += ";" + filePattern.toUpperCase();
+   auto onChosen = [this, clipId](const juce::FileChooser& chooser)
+   {
+      juce::File file = GetChosenFileForReading(chooser);
+      if (!file.existsAsFile())
+         return;
+      PlaylistClip* target = mGrid.FindClipById(clipId);
+      if (target == nullptr || target->type != PlaylistClipType::Audio)
+         return;
+      target->samplePath = file.getFullPathName().toStdString();
+      mMissingAudioPaths.erase(target->samplePath);
+      auto existing = mAudioSamples.find(clipId);
+      if (existing != mAudioSamples.end())
+      {
+         delete existing->second;
+         mAudioSamples.erase(existing);
+      }
+      Sample* sample = new Sample();
+      if (sample->Read(target->samplePath.c_str()))
+         mAudioSamples[clipId] = sample;
+      else
+      {
+         delete sample;
+         mMissingAudioPaths.insert(target->samplePath);
+      }
+   };
+   BrowseForFileToOpen("Load sample", juce::File(ofToSamplePath("")), filePattern, onChosen);
+}
+
+void Playlist::EnsureAudioLoaded()
+{
+   for (const auto& clip : mGrid.GetClips())
+   {
+      if (clip.type != PlaylistClipType::Audio || clip.samplePath.empty())
+         continue;
+      if (mAudioSamples.find(clip.id) != mAudioSamples.end())
+         continue;
+      if (mMissingAudioPaths.find(clip.samplePath) != mMissingAudioPaths.end())
+         continue;
+      Sample* sample = new Sample();
+      if (sample->Read(clip.samplePath.c_str()))
+         mAudioSamples[clip.id] = sample;
+      else
+      {
+         delete sample;
+         mMissingAudioPaths.insert(clip.samplePath);
+      }
+   }
+}
 void Playlist::ToggleAutomationPoint(int col, int row)
 {
    PlaylistClip* clip = SelectedClip();
@@ -673,6 +846,7 @@ void Playlist::DrawModule()
    mOctUpButton->Draw();
    mSnapshotIndexSlider->Draw();
    mLearnSlider->Draw();
+   mLoadAudioButton->Draw();
    mLoopStartSlider->Draw();
    mLoopEndSlider->Draw();
 
@@ -727,8 +901,22 @@ void Playlist::DrawModule()
       ofSetColor(255, 255, 255, 90);
       ofRect(rect.getMaxX() - 4, rect.y + 4, 2, rect.height - 8);
       std::string label = ClipTypeName(clip.type);
-      if (!clip.reference.empty())
+      if (clip.type == PlaylistClipType::Audio)
+      {
+         if (!clip.samplePath.empty())
+         {
+            size_t slash = clip.samplePath.find_last_of("/\\");
+            label += ">" + clip.samplePath.substr(slash == std::string::npos ? 0 : slash + 1);
+         }
+         else
+         {
+            label += ">(no file)";
+         }
+      }
+      else if (!clip.reference.empty())
+      {
          label += ">" + clip.reference;
+      }
       if (clip.type == PlaylistClipType::Snapshot)
          label += " #" + ofToString(clip.snapshotIndex);
       DrawTextNormal(label, rect.x + 4, rect.y + 12);
@@ -771,8 +959,8 @@ void Playlist::DrawModule()
       ofLine(x, timeline.y - 2, x, timeline.y + timeline.height + 2);
    }
 
-   // Editor area for the selected note, snapshot, or automation clip.
-   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected())
+   // Editor area for the selected note, snapshot, automation, or audio clip.
+   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected())
    {
       ofRectangle editor = EditorRect();
       ofFill();
@@ -841,10 +1029,38 @@ void Playlist::DrawModule()
       }
    }
 
+   // Info panel for the selected audio clip.
+   if (IsAudioClipSelected())
+   {
+      const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
+      ofRectangle editor = EditorRect();
+      ofSetColor(255, 255, 255, 200);
+      if (clip->samplePath.empty())
+      {
+         DrawTextNormal("no file (use load)", editor.x + 4, editor.y + 14);
+      }
+      else
+      {
+         DrawTextNormal(clip->samplePath, editor.x + 4, editor.y + 14);
+         auto it = mAudioSamples.find(clip->id);
+         if (it != mAudioSamples.end() && it->second != nullptr)
+            DrawTextNormal(ofToString(it->second->LengthInSamples()) + " samples", editor.x + 4, editor.y + 30);
+         else if (mMissingAudioPaths.find(clip->samplePath) != mMissingAudioPaths.end())
+         {
+            ofSetColor(255, 120, 80);
+            DrawTextNormal("missing file (clip is silent)", editor.x + 4, editor.y + 30);
+         }
+         else
+         {
+            DrawTextNormal("loading...", editor.x + 4, editor.y + 30);
+         }
+      }
+   }
+
    if (mCaptureArmed)
    {
       ofSetColor(255, 80, 80);
-      bool editorShown = IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected();
+      bool editorShown = IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected();
       DrawTextNormal("recording into selected clip...", kTimelineMargin, EditorTop() + (editorShown ? EditorRect().height + 4 : 0));
    }
 
@@ -901,7 +1117,7 @@ void Playlist::GetModuleDimensions(float& width, float& height)
 {
    width = mWidth;
    height = TimelineTop() + TimelineHeight() + kTimelineMargin;
-   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected())
+   if (IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected())
       height = EditorTop() + kEditorRows * kEditorCellH + 16 + kTimelineMargin;
    if (mCaptureArmed)
       height += 14;
@@ -912,9 +1128,9 @@ void Playlist::OnClicked(float x, float y, bool right)
    if (right)
       return;
 
-   // Editors first (note piano roll, automation curve; snapshot taps
-   // in the info panel do nothing).
-   if ((IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected()) && EditorRect().contains(x, y))
+   // Editors first (note piano roll, automation curve; snapshot and
+   // audio taps in the info panel do nothing).
+   if ((IsNoteClipSelected() || IsSnapshotClipSelected() || IsAutomationClipSelected() || IsAudioClipSelected()) && EditorRect().contains(x, y))
    {
       if (IsNoteClipSelected())
       {
@@ -1035,6 +1251,12 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
    {
       if (mSelectedClipId >= 0)
       {
+         auto existing = mAudioSamples.find(mSelectedClipId);
+         if (existing != mAudioSamples.end())
+         {
+            delete existing->second;
+            mAudioSamples.erase(existing);
+         }
          mGrid.RemoveClip(mSelectedClipId);
          mSelectedClipId = -1;
       }
@@ -1067,6 +1289,11 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
          std::vector<std::string> lfos = TheSynth->GetModuleNames<LFO*>();
          names.insert(names.end(), recorders.begin(), recorders.end());
          names.insert(names.end(), lfos.begin(), lfos.end());
+      }
+      else if (clip->type == PlaylistClipType::Audio)
+      {
+         LoadAudioFileForSelectedClip();
+         return;
       }
       else
       {
@@ -1163,11 +1390,13 @@ void Playlist::SaveState(FileStreamOut& out)
    out << mGrid.ToText();
 
    // Explicit cable persistence (base class saving is suppressed so the
-   // dynamic automation cable count stays aligned with the grid).
+   // dynamic cable counts stay aligned with the grid). Order: note,
+   // automation outputs, audio output.
    mNoteCable->SaveState(out);
    out << (int)mAutomationCables.size();
    for (auto* cable : mAutomationCables)
       cable->SaveState(out);
+   mAudioCable->SaveState(out);
 }
 
 void Playlist::LoadState(FileStreamIn& in, int rev)
@@ -1209,9 +1438,13 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
             dummy->LoadState(in);
          }
       }
+      if (rev >= 3)
+         mAudioCable->LoadState(in);
    }
-   // rev 0/1 saves predate explicit cables: the base class already
-   // restored the note output above, automation cables stay unpatched.
+   // Older saves predate parts of the explicit cable set: rev 0/1 had only
+   // the base-class note output (already restored above), rev 2 adds
+   // note/automation cables. Missing sections stay unpatched.
+   ClearAudioSamples();
    mSelectedClipId = -1;
    mDragClipId = -1;
    mDragMode = DragMode::None;
