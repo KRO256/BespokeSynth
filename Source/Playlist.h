@@ -88,7 +88,7 @@ public:
 
    void SaveState(FileStreamOut& out) override;
    void LoadState(FileStreamIn& in, int rev) override;
-   int GetModuleSaveStateRev() const override { return 6; }
+   int GetModuleSaveStateRev() const override { return 7; }
 
    bool ShouldSuppressAutomaticOutputCable() override { return true; }
    bool ShouldSavePatchCableSources() const override { return false; }
@@ -144,6 +144,8 @@ private:
    bool IsAudioClipSelected() const;
    PlaylistClip* SelectedClip();
    void SyncLaneOutputs();
+   PatchCableSource* LaneOutputCable(const PlaylistLane& lane);
+   void FanOutCable(PatchCableSource* source, PlaylistClipType kind);
    void LayoutControls();
    float EditorTop() const;
    ofRectangle EditorRect();
@@ -215,7 +217,7 @@ private:
 
    bool mAudioPollerAdded{ false };
    std::map<int, AdditionalNoteCable*> mLaneNoteCables; //keyed by lane id
-   std::map<int, PatchCableSource*> mLaneCables; //automation outputs, keyed by lane id
+   std::map<int, PatchCableSource*> mLaneAutoCables; //automation outputs, keyed by lane id
    std::map<int, PatchCableSource*> mLaneAudioCables; //audio outputs, keyed by lane id
 
    moodycamel::ReaderWriterQueue<NoteMessage> mCaptureQueue{ 256 };

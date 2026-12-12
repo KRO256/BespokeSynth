@@ -46,8 +46,8 @@
 #include <cmath>
 
 static const float kTimelineMargin = 6;
-static const float kLaneHeight = 44; //room for three touch-friendly cable nubs per lane
-static const float kLaneGap = 4;
+static const float kLaneHeight = 30;
+static const float kLaneGap = 4; //room for a touch-friendly cable nub per lane
 static const float kResizeZone = 10; //touch-friendly edge handle width
 static const float kLabelWidth = 60; //tap zone that toggles lane mute
 static const int kEditorRows = 12;
@@ -264,8 +264,8 @@ void Playlist::OutputAutomation(double bar, double time)
    {
       if (lane.muted)
          continue;
-      auto cableIt = mLaneCables.find(lane.id);
-      if (cableIt == mLaneCables.end() || cableIt->second == nullptr)
+      auto cableIt = mLaneAutoCables.find(lane.id);
+      if (cableIt == mLaneAutoCables.end() || cableIt->second == nullptr)
          continue;
       const PlaylistClip* active = nullptr;
       for (const auto& clip : mGrid.GetClips())
@@ -657,51 +657,86 @@ PlaylistClip* Playlist::SelectedClip()
    return mGrid.FindClipById(mSelectedClipId);
 }
 
-void Playlist::SyncLaneOutputs()
+PatchCableSource* Playlist::LaneOutputCable(const PlaylistLane& lane)
 {
-   // All lane outputs are keyed by lane id, so removing a middle lane
-   // deletes exactly its own cables (and drops their patches), matching
-   // the lane's clips being deleted too.
+   if (lane.kind == PlaylistClipType::Note)
+   {
+      auto it = mLaneNoteCables.find(lane.id);
+      return (it == mLaneNoteCables.end()) ? nullptr : it->second->GetPatchCableSource();
+   }
+   if (lane.kind == PlaylistClipType::Automation)
+   {
+      auto it = mLaneAutoCables.find(lane.id);
+      return (it == mLaneAutoCables.end()) ? nullptr : it->second;
+   }
+   if (lane.kind == PlaylistClipType::Audio)
+   {
+      auto it = mLaneAudioCables.find(lane.id);
+      return (it == mLaneAudioCables.end()) ? nullptr : it->second;
+   }
+   return nullptr; //snapshot lanes have no output
+}
+
+void Playlist::FanOutCable(PatchCableSource* source, PlaylistClipType kind)
+{
+   // Copies one cable's connections to every lane of the given kind.
+   // Used when migrating old shared outputs.
+   if (source == nullptr)
+      return;
    for (const auto& lane : mGrid.GetLanes())
    {
-      if (mLaneCables.find(lane.id) == mLaneCables.end())
+      if (lane.kind != kind)
+         continue;
+      PatchCableSource* dest = LaneOutputCable(lane);
+      if (dest == nullptr || dest == source)
+         continue;
+      for (auto* cable : source->GetPatchCables())
       {
-         PatchCableSource* cable = new PatchCableSource(this, kConnectionType_UIControl);
-         cable->SetAllowMultipleTargets(true);
-         AddPatchCableSource(cable);
-         mLaneCables[lane.id] = cable;
+         IClickable* target = cable->GetTarget();
+         if (target == nullptr)
+            continue;
+         PatchCable* added = dest->AddPatchCable(target);
+         if (added != nullptr)
+            dest->SetPatchCableTarget(added, target, false);
       }
-      if (mLaneNoteCables.find(lane.id) == mLaneNoteCables.end())
+   }
+}
+
+void Playlist::SyncLaneOutputs()
+{
+   // Each lane owns exactly the output matching its kind; other kinds are
+   // never created, so every lane shows a single cable. Removing a lane
+   // deletes its cable (and drops its patches), matching the lane's clips
+   // being deleted too.
+   for (const auto& lane : mGrid.GetLanes())
+   {
+      if (lane.kind == PlaylistClipType::Note && mLaneNoteCables.find(lane.id) == mLaneNoteCables.end())
       {
          AdditionalNoteCable* cable = new AdditionalNoteCable();
          cable->SetPatchCableSource(new PatchCableSource(this, kConnectionType_Note));
          AddPatchCableSource(cable->GetPatchCableSource());
          mLaneNoteCables[lane.id] = cable;
       }
-      if (mLaneAudioCables.find(lane.id) == mLaneAudioCables.end())
+      if (lane.kind == PlaylistClipType::Automation && mLaneAutoCables.find(lane.id) == mLaneAutoCables.end())
+      {
+         PatchCableSource* cable = new PatchCableSource(this, kConnectionType_UIControl);
+         cable->SetAllowMultipleTargets(true);
+         AddPatchCableSource(cable);
+         mLaneAutoCables[lane.id] = cable;
+      }
+      if (lane.kind == PlaylistClipType::Audio && mLaneAudioCables.find(lane.id) == mLaneAudioCables.end())
       {
          PatchCableSource* cable = new PatchCableSource(this, kConnectionType_Audio);
          AddPatchCableSource(cable);
          mLaneAudioCables[lane.id] = cable;
       }
    }
-   for (auto it = mLaneCables.begin(); it != mLaneCables.end();)
-   {
-      if (mGrid.FindLaneById(it->first) == nullptr)
-      {
-         RemovePatchCableSource(it->second); //also deletes the cable and its patches
-         it = mLaneCables.erase(it);
-      }
-      else
-      {
-         ++it;
-      }
-   }
    for (auto it = mLaneNoteCables.begin(); it != mLaneNoteCables.end();)
    {
-      if (mGrid.FindLaneById(it->first) == nullptr)
+      const PlaylistLane* lane = mGrid.FindLaneById(it->first);
+      if (lane == nullptr || lane->kind != PlaylistClipType::Note)
       {
-         RemovePatchCableSource(it->second->GetPatchCableSource()); //also deletes the source and its patches
+         RemovePatchCableSource(it->second->GetPatchCableSource());
          delete it->second;
          it = mLaneNoteCables.erase(it);
       }
@@ -710,11 +745,25 @@ void Playlist::SyncLaneOutputs()
          ++it;
       }
    }
+   for (auto it = mLaneAutoCables.begin(); it != mLaneAutoCables.end();)
+   {
+      const PlaylistLane* lane = mGrid.FindLaneById(it->first);
+      if (lane == nullptr || lane->kind != PlaylistClipType::Automation)
+      {
+         RemovePatchCableSource(it->second);
+         it = mLaneAutoCables.erase(it);
+      }
+      else
+      {
+         ++it;
+      }
+   }
    for (auto it = mLaneAudioCables.begin(); it != mLaneAudioCables.end();)
    {
-      if (mGrid.FindLaneById(it->first) == nullptr)
+      const PlaylistLane* lane = mGrid.FindLaneById(it->first);
+      if (lane == nullptr || lane->kind != PlaylistClipType::Audio)
       {
-         RemovePatchCableSource(it->second); //also deletes the cable and its patches
+         RemovePatchCableSource(it->second);
          it = mLaneAudioCables.erase(it);
       }
       else
@@ -831,31 +880,32 @@ void Playlist::LayoutControls()
       y += 17;
    }
 
-   // Lane output nubs sit at the right edge of their lane so each lane's
-   // note/automation/audio outputs stay distinguishable and grabbable.
+   // Each lane's single output nub sits at the right edge of its lane.
    // (With default automatic positioning they would all pile up at the
-   // module's bottom edge and overlap.) Top to bottom: note, automation,
-   // audio.
+   // module's bottom edge and overlap.)
    for (size_t order = 0; order < mGrid.GetLanes().size(); ++order)
    {
       float rowTop = TimelineTop() + order * (kLaneHeight + kLaneGap);
+      PatchCableSource* cable = nullptr;
       auto noteIt = mLaneNoteCables.find(mGrid.GetLanes()[order].id);
       if (noteIt != mLaneNoteCables.end() && noteIt->second != nullptr)
+         cable = noteIt->second->GetPatchCableSource();
+      else
       {
-         noteIt->second->GetPatchCableSource()->SetManualPosition((int)mWidth - 6, (int)(rowTop + 10));
-         noteIt->second->GetPatchCableSource()->SetOverrideCableDir(ofVec2f(1, 0), PatchCableSource::Side::kRight);
+         auto autoIt = mLaneAutoCables.find(mGrid.GetLanes()[order].id);
+         if (autoIt != mLaneAutoCables.end())
+            cable = autoIt->second;
+         else
+         {
+            auto audioIt = mLaneAudioCables.find(mGrid.GetLanes()[order].id);
+            if (audioIt != mLaneAudioCables.end())
+               cable = audioIt->second;
+         }
       }
-      auto autoIt = mLaneCables.find(mGrid.GetLanes()[order].id);
-      if (autoIt != mLaneCables.end() && autoIt->second != nullptr)
+      if (cable != nullptr)
       {
-         autoIt->second->SetManualPosition((int)mWidth - 6, (int)(rowTop + 22));
-         autoIt->second->SetOverrideCableDir(ofVec2f(1, 0), PatchCableSource::Side::kRight);
-      }
-      auto audioIt = mLaneAudioCables.find(mGrid.GetLanes()[order].id);
-      if (audioIt != mLaneAudioCables.end() && audioIt->second != nullptr)
-      {
-         audioIt->second->SetManualPosition((int)mWidth - 6, (int)(rowTop + 34));
-         audioIt->second->SetOverrideCableDir(ofVec2f(1, 0), PatchCableSource::Side::kRight);
+         cable->SetManualPosition((int)mWidth - 6, (int)(rowTop + kLaneHeight / 2));
+         cable->SetOverrideCableDir(ofVec2f(1, 0), PatchCableSource::Side::kRight);
       }
    }
 }
@@ -1743,15 +1793,19 @@ void Playlist::SaveState(FileStreamOut& out)
 
    // Explicit cable persistence (base class saving is suppressed so the
    // dynamic lane cable count stays aligned with the grid).
-   // Order: lane note outputs, lane automation outputs, lane audio
-   // outputs (all in lane order).
+   // One output per lane (matching its kind), in lane order.
    out << (int)mGrid.GetNumLanes();
    for (const auto& lane : mGrid.GetLanes())
-      mLaneNoteCables[lane.id]->GetPatchCableSource()->SaveState(out);
-   for (const auto& lane : mGrid.GetLanes())
-      mLaneCables[lane.id]->SaveState(out);
-   for (const auto& lane : mGrid.GetLanes())
-      mLaneAudioCables[lane.id]->SaveState(out);
+   {
+      PatchCableSource* cable = LaneOutputCable(lane);
+      if (cable != nullptr)
+         cable->SaveState(out);
+      else
+      {
+         PatchCableSource dummy(this, kConnectionType_Special);
+         dummy.SaveState(out); //snapshot lanes have no output; keep the slot aligned
+      }
+   }
 }
 
 void Playlist::LoadState(FileStreamIn& in, int rev)
@@ -1780,58 +1834,19 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
    }
    SyncLaneOutputs();
 
-   if (rev >= 6)
+   if (rev >= 7)
    {
-      // Current format: lane note / automation / audio outputs in lane order.
+      // Current format: one output per lane (matching its kind).
       int numLanes = 0;
       in >> numLanes;
       PatchCableSource* dummy = nullptr;
-      auto loadInto = [&](std::map<int, PatchCableSource*>& cables)
+      for (int i = 0; i < numLanes; ++i)
       {
-         for (int i = 0; i < numLanes; ++i)
-         {
-            if (i < mGrid.GetNumLanes() && cables.find(mGrid.GetLanes()[i].id) != cables.end())
-               cables[mGrid.GetLanes()[i].id]->LoadState(in);
-            else
-            {
-               if (dummy == nullptr)
-                  dummy = new PatchCableSource(this, kConnectionType_Special);
-               dummy->LoadState(in);
-            }
-         }
-      };
-      auto loadNoteInto = [&](std::map<int, AdditionalNoteCable*>& cables)
-      {
-         for (int i = 0; i < numLanes; ++i)
-         {
-            if (i < mGrid.GetNumLanes() && cables.find(mGrid.GetLanes()[i].id) != cables.end())
-               cables[mGrid.GetLanes()[i].id]->GetPatchCableSource()->LoadState(in);
-            else
-            {
-               if (dummy == nullptr)
-                  dummy = new PatchCableSource(this, kConnectionType_Special);
-               dummy->LoadState(in);
-            }
-         }
-      };
-      loadNoteInto(mLaneNoteCables);
-      loadInto(mLaneCables);
-      loadInto(mLaneAudioCables);
-   }
-   else if (rev == 5)
-   {
-      // Per-lane note + automation outputs, one shared audio output.
-      // Note/automation cables map by lane order; the shared audio output
-      // fans out to every audio lane, preserving playback.
-      for (const auto& lane : mGrid.GetLanes())
-         mLaneNoteCables[lane.id]->GetPatchCableSource()->LoadState(in);
-      int numOldCables = 0;
-      in >> numOldCables;
-      PatchCableSource* dummy = nullptr;
-      for (int i = 0; i < numOldCables; ++i)
-      {
-         if (i < mGrid.GetNumLanes() && mLaneCables.find(mGrid.GetLanes()[i].id) != mLaneCables.end())
-            mLaneCables[mGrid.GetLanes()[i].id]->LoadState(in);
+         PatchCableSource* cable = nullptr;
+         if (i < mGrid.GetNumLanes())
+            cable = LaneOutputCable(mGrid.GetLanes()[i]);
+         if (cable != nullptr)
+            cable->LoadState(in);
          else
          {
             if (dummy == nullptr)
@@ -1839,7 +1854,68 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
             dummy->LoadState(in);
          }
       }
-      // Shared audio output fans out to every audio lane, preserving playback.
+   }
+   else if (rev == 6)
+   {
+      // Three sections in lane order: note, automation, audio outputs.
+      // Each section maps to lanes of the matching kind.
+      int numLanes = 0;
+      in >> numLanes;
+      PatchCableSource* dummy = nullptr;
+      auto loadKindInto = [&](PlaylistClipType kind)
+      {
+         for (int i = 0; i < numLanes; ++i)
+         {
+            const PlaylistLane* lane = (i < mGrid.GetNumLanes()) ? &mGrid.GetLanes()[i] : nullptr;
+            PatchCableSource* cable = (lane != nullptr && lane->kind == kind) ? LaneOutputCable(*lane) : nullptr;
+            if (cable != nullptr)
+               cable->LoadState(in);
+            else
+            {
+               if (dummy == nullptr)
+                  dummy = new PatchCableSource(this, kConnectionType_Special);
+               dummy->LoadState(in);
+            }
+         }
+      };
+      loadKindInto(PlaylistClipType::Note);
+      loadKindInto(PlaylistClipType::Automation);
+      loadKindInto(PlaylistClipType::Audio);
+   }
+   else if (rev == 5)
+   {
+      // Per-lane note + automation outputs (by lane order), one shared
+      // audio output. Note/automation sections map to lanes of the
+      // matching kind; the shared audio output fans out to every audio
+      // lane, preserving playback.
+      PatchCableSource* dummy = nullptr;
+      for (const auto& lane : mGrid.GetLanes())
+      {
+         PatchCableSource* cable = (lane.kind == PlaylistClipType::Note) ? LaneOutputCable(lane) : nullptr;
+         if (cable != nullptr)
+            cable->LoadState(in);
+         else
+         {
+            if (dummy == nullptr)
+               dummy = new PatchCableSource(this, kConnectionType_Special);
+            dummy->LoadState(in);
+         }
+      }
+      int numOldCables = 0;
+      in >> numOldCables;
+      for (int i = 0; i < numOldCables; ++i)
+      {
+         const PlaylistLane* lane = (i < mGrid.GetNumLanes()) ? &mGrid.GetLanes()[i] : nullptr;
+         PatchCableSource* cable = (lane != nullptr && lane->kind == PlaylistClipType::Automation) ? LaneOutputCable(*lane) : nullptr;
+         if (cable != nullptr)
+            cable->LoadState(in);
+         else
+         {
+            if (dummy == nullptr)
+               dummy = new PatchCableSource(this, kConnectionType_Special);
+            dummy->LoadState(in);
+         }
+      }
       const PlaylistLane* firstAudio = nullptr;
       for (const auto& lane : mGrid.GetLanes())
       {
@@ -1851,21 +1927,16 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
       }
       if (firstAudio != nullptr)
       {
-         PatchCableSource* dest = mLaneAudioCables[firstAudio->id];
-         dest->LoadState(in);
-         for (const auto& lane : mGrid.GetLanes())
+         PatchCableSource* dest = LaneOutputCable(*firstAudio);
+         if (dest != nullptr)
          {
-            if (lane.kind != PlaylistClipType::Audio || lane.id == firstAudio->id)
-               continue;
-            PatchCableSource* other = mLaneAudioCables[lane.id];
-            for (auto* cable : dest->GetPatchCables())
-            {
-               IClickable* target = cable->GetTarget();
-               if (target == nullptr)
-                  continue;
-               other->AddPatchCable(target);
-               other->SetPatchCableTarget(other->GetPatchCables().back(), target, false);
-            }
+            dest->LoadState(in);
+            FanOutCable(dest, PlaylistClipType::Audio);
+         }
+         else
+         {
+            PatchCableSource skipped(this, kConnectionType_Special);
+            skipped.LoadState(in);
          }
       }
       else
@@ -1873,73 +1944,66 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
          // No audio lanes: parse without creating anything.
          bool wasLoadingPreset = PatchCableSource::sIsLoadingModulePreset;
          PatchCableSource::sIsLoadingModulePreset = true;
-         PatchCableSource dummy(this, kConnectionType_Special);
-         dummy.LoadState(in);
+         PatchCableSource skipped(this, kConnectionType_Special);
+         skipped.LoadState(in);
          PatchCableSource::sIsLoadingModulePreset = wasLoadingPreset;
       }
    }
    else if (rev == 4)
    {
-      // The old shared note output fans out to every lane, preserving the
-      // old playback (everything went to the same target). Automation
-      // cables map by lane order; the grid needs no conversion.
-      if (!mGrid.GetLanes().empty())
-         mLaneNoteCables[mGrid.GetLanes().front().id]->GetPatchCableSource()->LoadState(in);
-      else
+      // One shared note output, per-track automation outputs, one shared
+      // audio output. The shared outputs fan out to lanes of the matching
+      // kind; automation sections map by lane order to automation lanes.
+      PatchCableSource* dummy = nullptr;
+      auto discard = [&]()
       {
-         PatchCableSource dummy(this, kConnectionType_Special);
-         dummy.LoadState(in);
-      }
-      for (size_t i = 1; i < mGrid.GetLanes().size(); ++i)
+         if (dummy == nullptr)
+            dummy = new PatchCableSource(this, kConnectionType_Special);
+         dummy->LoadState(in);
+      };
+      const PlaylistLane* firstNote = nullptr;
+      for (const auto& lane : mGrid.GetLanes())
       {
-         PatchCableSource* first = mLaneNoteCables[mGrid.GetLanes().front().id]->GetPatchCableSource();
-         PatchCableSource* dest = mLaneNoteCables[mGrid.GetLanes()[i].id]->GetPatchCableSource();
-         for (auto* cable : first->GetPatchCables())
+         if (lane.kind == PlaylistClipType::Note)
          {
-            IClickable* target = cable->GetTarget();
-            if (target == nullptr)
-               continue;
-            dest->AddPatchCable(target);
-            dest->SetPatchCableTarget(dest->GetPatchCables().back(), target, false);
+            firstNote = &lane;
+            break;
          }
       }
+      if (firstNote != nullptr)
+         LaneOutputCable(*firstNote)->LoadState(in);
+      else
+         discard();
+      if (firstNote != nullptr)
+         FanOutCable(LaneOutputCable(*firstNote), PlaylistClipType::Note);
       int numOldCables = 0;
       in >> numOldCables;
-      PatchCableSource* dummy = nullptr;
       for (int i = 0; i < numOldCables; ++i)
       {
-         if (i < mGrid.GetNumLanes() && mLaneCables.find(mGrid.GetLanes()[i].id) != mLaneCables.end())
-            mLaneCables[mGrid.GetLanes()[i].id]->LoadState(in);
+         const PlaylistLane* lane = (i < mGrid.GetNumLanes()) ? &mGrid.GetLanes()[i] : nullptr;
+         PatchCableSource* cable = (lane != nullptr && lane->kind == PlaylistClipType::Automation) ? LaneOutputCable(*lane) : nullptr;
+         if (cable != nullptr)
+            cable->LoadState(in);
          else
+            discard();
+      }
+      const PlaylistLane* firstAudio = nullptr;
+      for (const auto& lane : mGrid.GetLanes())
+      {
+         if (lane.kind == PlaylistClipType::Audio)
          {
-            if (dummy == nullptr)
-               dummy = new PatchCableSource(this, kConnectionType_Special);
-            dummy->LoadState(in);
+            firstAudio = &lane;
+            break;
          }
       }
-      // Shared audio output fans out to every lane, preserving the old
-      // everything-to-one-target playback.
-      const PlaylistLane* firstLane = mGrid.GetLanes().empty() ? nullptr : &mGrid.GetLanes().front();
-      if (firstLane != nullptr)
-         mLaneAudioCables[firstLane->id]->LoadState(in);
+      if (firstAudio != nullptr)
+      {
+         PatchCableSource* dest = LaneOutputCable(*firstAudio);
+         dest->LoadState(in);
+         FanOutCable(dest, PlaylistClipType::Audio);
+      }
       else
-      {
-         PatchCableSource dummy(this, kConnectionType_Special);
-         dummy.LoadState(in);
-      }
-      for (size_t i = 1; i < mGrid.GetLanes().size(); ++i)
-      {
-         PatchCableSource* first = mLaneAudioCables[mGrid.GetLanes().front().id];
-         PatchCableSource* dest = mLaneAudioCables[mGrid.GetLanes()[i].id];
-         for (auto* cable : first->GetPatchCables())
-         {
-            IClickable* target = cable->GetTarget();
-            if (target == nullptr)
-               continue;
-            dest->AddPatchCable(target);
-            dest->SetPatchCableTarget(dest->GetPatchCables().back(), target, false);
-         }
-      }
+         discard();
    }
    else if (rev >= 2)
    {
