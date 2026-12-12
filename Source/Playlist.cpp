@@ -38,7 +38,6 @@
 #include "NoteCanvas.h"
 #include "Sample.h"
 #include "SaveTarget.h"
-#include "Snapshots.h"
 #include "SynthGlobals.h"
 #include "ofxJSONElement.h"
 
@@ -61,8 +60,6 @@ static ModuleCategory ClipTypeCategory(PlaylistClipType type)
          return kModuleCategory_Audio;
       case PlaylistClipType::Automation:
          return kModuleCategory_Modulator;
-      case PlaylistClipType::Snapshot:
-         return kModuleCategory_Other;
       case PlaylistClipType::Note:
       default:
          return kModuleCategory_Note;
@@ -116,7 +113,6 @@ void Playlist::CreateUIControls()
    mOctUpButton = new ClickButton(this, "oct+", -1, -1);
    mLoopStartSlider = new IntSlider(this, "loop start", -1, -1, mWidth - 6, 15, &mLoopStart, 0, mNumBars);
    mLoopEndSlider = new IntSlider(this, "loop end", -1, -1, mWidth - 6, 15, &mLoopEnd, 0, mNumBars);
-   mSnapshotIndexSlider = new IntSlider(this, "snap idx", -1, -1, mWidth - 6, 15, &mSnapshotIndexEdit, 0, 31);
    mLearnSlider = new FloatSlider(this, "learn", -1, -1, 120, 15, &mLearnValue, 0, 1);
    mLoadAudioButton = new ClickButton(this, "load", -1, -1);
    mLaneNameEntry = new TextEntry(this, "lane name", -1, -1, 12, &mLaneNameEdit);
@@ -139,7 +135,6 @@ void Playlist::CreateUIControls()
    // overwrite the grid from their blob in LoadState.
    mGrid.AddLane("note", PlaylistClipType::Note);
    mGrid.AddLane("auto", PlaylistClipType::Automation);
-   mGrid.AddLane("snap", PlaylistClipType::Snapshot);
    mGrid.AddLane("audio", PlaylistClipType::Audio);
    SyncLaneOutputs();
    SetView(View::Timeline);
@@ -152,8 +147,6 @@ void Playlist::Init()
    TheTransport->AddAudioPoller(this);
    mAudioPollerAdded = true;
    mLastWindowEnd = 0;
-   mLastPollBar = 0;
-   mFirstPollDone = false;
 }
 
 void Playlist::OnTimeEvent(double time)
@@ -296,12 +289,7 @@ void Playlist::Poll()
    DrainCaptureQueue();
    CaptureAutomation();
    EnsureAudioLoaded();
-   SyncSnapshotEditor();
    SyncLaneNameEntry();
-   if (mEnabled)
-      TriggerSnapshotClips();
-   else
-      mFirstPollDone = false;
    if (mView == View::Editor && mGrid.FindClipById(mSelectedClipId) == nullptr)
       SetView(View::Timeline);
 }
@@ -414,60 +402,6 @@ void Playlist::CaptureAutomation()
    captured.value = mLearnValue;
    clip->automation.push_back(captured);
    PlaylistGrid::SortAutomation(*clip);
-}
-
-void Playlist::SyncSnapshotEditor()
-{
-   if (mSelectedClipId == mSnapshotSyncClipId)
-      return;
-   mSnapshotSyncClipId = mSelectedClipId;
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   if (clip != nullptr && clip->type == PlaylistClipType::Snapshot)
-      mSnapshotIndexEdit = clip->snapshotIndex;
-}
-
-void Playlist::TriggerSnapshotClips()
-{
-   double now = TheTransport->GetMeasureTime(gTime);
-   if (!mFirstPollDone)
-   {
-      mLastPollBar = now;
-      mFirstPollDone = true;
-      return;
-   }
-   if (now < mLastPollBar - 1e-6)
-   {
-      // Backward jump (reset, loop wrap, scrub): fire clips at the landing point.
-      for (const auto& clip : mGrid.GetClips())
-      {
-         if (clip.type == PlaylistClipType::Snapshot && clip.startBar > now - 0.001 && clip.startBar <= now)
-            FireSnapshotClip(clip);
-      }
-   }
-   else
-   {
-      for (const auto& clip : mGrid.GetClips())
-      {
-         if (clip.type != PlaylistClipType::Snapshot)
-            continue;
-         const PlaylistLane* lane = mGrid.FindLaneById(clip.laneId);
-         if (lane != nullptr && lane->muted)
-            continue;
-         if (PlaylistGrid::IsBarTriggered(clip.startBar, mLastPollBar, now, mLoopEnabled, mLoopStart, mLoopEnd))
-            FireSnapshotClip(clip);
-      }
-   }
-   mLastPollBar = now;
-}
-
-void Playlist::FireSnapshotClip(const PlaylistClip& clip)
-{
-   if (clip.reference.empty())
-      return;
-   Snapshots* snapshots = dynamic_cast<Snapshots*>(TheSynth->FindModule(clip.reference));
-   if (snapshots == nullptr || !snapshots->HasSnapshot(clip.snapshotIndex))
-      return;
-   snapshots->SetSnapshot(clip.snapshotIndex, gTime);
 }
 
 void Playlist::Process(double time)
@@ -634,12 +568,6 @@ bool Playlist::IsNoteClipSelected() const
    return clip != nullptr && clip->type == PlaylistClipType::Note;
 }
 
-bool Playlist::IsSnapshotClipSelected() const
-{
-   const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
-   return clip != nullptr && clip->type == PlaylistClipType::Snapshot;
-}
-
 bool Playlist::IsAutomationClipSelected() const
 {
    const PlaylistClip* clip = mGrid.FindClipById(mSelectedClipId);
@@ -790,8 +718,6 @@ float Playlist::ControlsBottom() const
    if (mView == View::Editor)
    {
       float bottom = 37;
-      if (IsSnapshotClipSelected())
-         bottom += 17;
       if (IsAutomationClipSelected())
          bottom += 17;
       if (IsAudioClipSelected())
@@ -845,13 +771,6 @@ void Playlist::LayoutControls()
 
    // Editor-only controls live in the dynamic stack below.
    float y = (mView == View::Timeline) ? 71 : 37;
-   bool showSnapshot = mView == View::Editor && IsSnapshotClipSelected();
-   mSnapshotIndexSlider->SetShowing(showSnapshot);
-   if (showSnapshot)
-   {
-      mSnapshotIndexSlider->SetPosition(3, y);
-      y += 17;
-   }
    bool showLearn = mView == View::Editor && IsAutomationClipSelected();
    mLearnSlider->SetShowing(showLearn);
    if (showLearn)
@@ -988,8 +907,6 @@ const char* Playlist::KindName(PlaylistClipType type) const
 {
    switch (type)
    {
-      case PlaylistClipType::Snapshot:
-         return "snap";
       case PlaylistClipType::Audio:
          return "audio";
       case PlaylistClipType::Automation:
@@ -1008,9 +925,6 @@ void Playlist::CycleLaneKind()
          mLaneKind = PlaylistClipType::Automation;
          break;
       case PlaylistClipType::Automation:
-         mLaneKind = PlaylistClipType::Snapshot;
-         break;
-      case PlaylistClipType::Snapshot:
          mLaneKind = PlaylistClipType::Audio;
          break;
       case PlaylistClipType::Audio:
@@ -1102,7 +1016,6 @@ void Playlist::DrawModule()
    mPositionSlider->SetExtents(0, mNumBars);
    mLoopStartSlider->SetExtents(0, mNumBars);
    mLoopEndSlider->SetExtents(0, mNumBars);
-   mSnapshotIndexSlider->SetExtents(0, 31);
 
    LayoutControls();
 
@@ -1121,7 +1034,6 @@ void Playlist::DrawModule()
    mCaptureCheckbox->Draw();
    mOctDownButton->Draw();
    mOctUpButton->Draw();
-   mSnapshotIndexSlider->Draw();
    mLearnSlider->Draw();
    mLoadAudioButton->Draw();
    mLoopStartSlider->Draw();
@@ -1210,8 +1122,6 @@ void Playlist::DrawTimeline()
       {
          label += ">" + clip.reference;
       }
-      if (clip.type == PlaylistClipType::Snapshot)
-         label += " #" + ofToString(clip.snapshotIndex);
       DrawTextNormal(label, rect.x + 4, rect.y + 12);
 
       // Embedded note preview dots.
@@ -1299,8 +1209,6 @@ void Playlist::DrawEditor()
       DrawNoteEditor(editor, *clip);
    else if (clip->type == PlaylistClipType::Automation)
       DrawAutomationEditor(editor, *clip);
-   else if (clip->type == PlaylistClipType::Snapshot)
-      DrawSnapshotPanel(editor, *clip);
    else if (clip->type == PlaylistClipType::Audio)
       DrawAudioPanel(editor, *clip);
 
@@ -1392,24 +1300,6 @@ void Playlist::DrawAutomationEditor(ofRectangle editor, const PlaylistClip& clip
    }
 }
 
-void Playlist::DrawSnapshotPanel(ofRectangle editor, const PlaylistClip& clip)
-{
-   ofSetColor(255, 255, 255, 200);
-   DrawTextNormal("fires snapshot #" + ofToString(clip.snapshotIndex) + " at bar " + ofToString(clip.startBar, 1), editor.x + 4, editor.y + 14);
-   std::string source = clip.reference.empty() ? std::string("(no source: use link)") : clip.reference;
-   Snapshots* snapshots = clip.reference.empty() ? nullptr : dynamic_cast<Snapshots*>(TheSynth->FindModule(clip.reference));
-   if (snapshots == nullptr && !clip.reference.empty())
-   {
-      ofSetColor(255, 120, 80);
-      DrawTextNormal("missing source: " + clip.reference, editor.x + 4, editor.y + 30);
-   }
-   else
-   {
-      ofSetColor(255, 255, 255, 200);
-      DrawTextNormal("source: " + source, editor.x + 4, editor.y + 30);
-   }
-}
-
 void Playlist::DrawAudioPanel(ofRectangle editor, const PlaylistClip& clip)
 {
    ofSetColor(255, 255, 255, 200);
@@ -1487,7 +1377,7 @@ void Playlist::OnClicked(float x, float y, bool right)
          if (col >= 0 && col < cols && row >= 0 && row < kEditorRows)
             ToggleAutomationPoint(col, row);
       }
-      // Snapshot/audio editor taps do nothing.
+      // Audio editor taps do nothing.
       mDragClipId = -1;
       mDragMode = DragMode::None;
       return;
@@ -1685,8 +1575,6 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
       std::vector<std::string> names;
       if (clip->type == PlaylistClipType::Note)
          names = TheSynth->GetModuleNames<NoteCanvas*>();
-      else if (clip->type == PlaylistClipType::Snapshot)
-         names = TheSynth->GetModuleNames<Snapshots*>();
       else if (clip->type == PlaylistClipType::Automation)
       {
          std::vector<std::string> recorders = TheSynth->GetModuleNames<ControlRecorder*>();
@@ -1708,8 +1596,6 @@ void Playlist::ButtonClicked(ClickButton* button, double time)
          clip->reference = names.front();
       else
          clip->reference = *it;
-      if (clip->type == PlaylistClipType::Snapshot)
-         mSnapshotSyncClipId = -2; //force editor resync
       return;
    }
    if (button == mOctDownButton)
@@ -1761,12 +1647,6 @@ void Playlist::IntSliderUpdated(IntSlider* slider, int oldVal, double time)
       mGrid.SetLoop(mLoopEnabled, mLoopStart, mLoopEnd);
       if (mLoopEnabled)
          SyncLoopToTransport(time);
-   }
-   if (slider == mSnapshotIndexSlider)
-   {
-      PlaylistClip* clip = SelectedClip();
-      if (clip != nullptr && clip->type == PlaylistClipType::Snapshot)
-         clip->snapshotIndex = mSnapshotIndexEdit;
    }
 }
 
@@ -1829,7 +1709,6 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
       mGrid.SetLoop(mLoopEnabled, mLoopStart, mLoopEnd);
       mGrid.AddLane("note", PlaylistClipType::Note);
       mGrid.AddLane("auto", PlaylistClipType::Automation);
-      mGrid.AddLane("snap", PlaylistClipType::Snapshot);
       mGrid.AddLane("audio", PlaylistClipType::Audio);
    }
    SyncLaneOutputs();
@@ -2032,12 +1911,9 @@ void Playlist::LoadState(FileStreamIn& in, int rev)
    mDragMode = DragMode::None;
    mPendingOffs.clear();
    mCaptureArmed = false;
-   mSnapshotSyncClipId = -2;
    mLaneNameSyncId = -2;
    mLaneNameEdit.clear();
    mLastWindowEnd = 0;
-   mLastPollBar = 0;
-   mFirstPollDone = false;
    SetView(View::Timeline);
 }
 

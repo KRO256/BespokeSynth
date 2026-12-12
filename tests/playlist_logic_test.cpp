@@ -33,13 +33,11 @@ int main()
    int noteLane = grid.AddLane("melody", PlaylistClipType::Note);
    int audioLane = grid.AddLane("drums", PlaylistClipType::Audio);
    int autoLane = grid.AddLane("filter", PlaylistClipType::Automation);
-   int snapLane = grid.AddLane("scenes", PlaylistClipType::Snapshot);
-   Check(noteLane != audioLane && grid.GetNumLanes() == 4, "lane ids unique");
+   Check(noteLane != audioLane && grid.GetNumLanes() == 3, "lane ids unique");
    int noteClip = grid.AddClip(PlaylistClipType::Note, noteLane, 0.6, 1.4);
    int audioClip = grid.AddClip(PlaylistClipType::Audio, audioLane, 4.0, 2.0);
    int autoClip = grid.AddClip(PlaylistClipType::Automation, autoLane, 2.0, 2.0);
-   int snapClip = grid.AddClip(PlaylistClipType::Snapshot, snapLane, 8.0, 1.0);
-   Check(noteClip >= 0 && audioClip >= 0 && autoClip >= 0 && snapClip >= 0, "typed lane clips");
+   Check(noteClip >= 0 && audioClip >= 0 && autoClip >= 0, "typed lane clips");
    Check(grid.AddClip(PlaylistClipType::Audio, noteLane, 0.0, 1.0) == -1, "reject mismatched kind");
    Check(grid.AddClip(PlaylistClipType::Note, 9999, 0.0, 1.0) == -1, "reject unknown lane");
    const PlaylistClip* found = grid.FindClipById(noteClip);
@@ -126,7 +124,6 @@ int main()
    saved.SetLoop(true, 8, 16);
    int leadLane = saved.AddLane("lead", PlaylistClipType::Note);
    int filterLane = saved.AddLane("filter", PlaylistClipType::Automation);
-   int sceneLane = saved.AddLane("scenes", PlaylistClipType::Snapshot);
    int drumLane = saved.AddLane("drums", PlaylistClipType::Audio);
    int nc = saved.AddClip(PlaylistClipType::Note, leadLane, 8.0, 4.0);
    PlaylistClip* editable = saved.FindClipById(nc);
@@ -137,8 +134,6 @@ int main()
    saved.FindClipById(ac)->automation.push_back(PlaylistAutomationPoint{ 0.0, 0.25f });
    saved.FindClipById(ac)->automation.push_back(PlaylistAutomationPoint{ 4.0, 0.75f });
    saved.FindClipById(ac)->reference = "macroslider";
-   int sc = saved.AddClip(PlaylistClipType::Snapshot, sceneLane, 16.0, 1.0);
-   saved.FindClipById(sc)->snapshotIndex = 3;
    int auc = saved.AddClip(PlaylistClipType::Audio, drumLane, 20.0, 2.0);
    saved.FindClipById(auc)->samplePath = "samples/kick.wav";
    saved.SetLaneMuted(filterLane, true);
@@ -149,15 +144,20 @@ int main()
    Check(loaded.GetLanes()[0].kind == PlaylistClipType::Note, "lane kind restored");
    Check(loaded.GetClipsAtBar(9.0).size() == 1, "clips at bar");
    Check(loaded.NumBars() == 64 && loaded.LoopEnabled() && loaded.LoopStart() == 8 && loaded.LoopEnd() == 16, "loop restored");
-   Check(loaded.GetNumLanes() == 4 && loaded.GetNumClips() == 4, "counts restored");
+   Check(loaded.GetNumLanes() == 3 && loaded.GetNumClips() == 3, "counts restored");
    Check(loaded.FindLaneById(filterLane)->muted, "lane mute restored");
    const PlaylistClip* loadedNote = loaded.FindClipById(nc);
    Check(loadedNote != nullptr && loadedNote->notes.size() == 2 && loadedNote->notes[1].pitch == 64, "notes restored");
    Check(loadedNote->laneId == leadLane, "clip lane restored");
    const PlaylistClip* loadedAuto = loaded.FindClipById(ac);
    Check(loadedAuto != nullptr && loadedAuto->automation.size() == 2 && loadedAuto->reference == "macroslider", "automation restored");
-   Check(loaded.FindClipById(sc)->snapshotIndex == 3, "snapshot index restored");
    Check(loaded.FindClipById(auc)->samplePath == "samples/kick.wav", "sample path restored");
+
+   // Retired snapshot clips are dropped on load.
+   std::string retiredBlob = "playlist-lanes-v2\n0 0 8 32 3 1 1 2\nL 0 0 0 old\nC 0 1 0 1 2 -1\nR \nS \nN 0\nA 0\nC 1 0 0 4 2 -1\nR \nS \nN 0\nA 0\n";
+   PlaylistGrid retired;
+   Check(retired.FromText(retiredBlob), "parse blob with retired clip");
+   Check(retired.GetNumClips() == 1 && retired.FindClipById(1) != nullptr, "snapshot clip dropped on load");
 
    // Migration from the typeless lanes format infers kinds from content.
    std::string oldBlob = "playlist-lanes-v1\n0 0 8 32 2 1 1 2\nL 0 0 mixed\nC 0 0 0 1 2 -1\nR \nS \nN 1\n60 0 1 100\nA 0\nC 1 2 0 4 2 -1\nR \nS samples/kick.wav\nN 0\nA 0\n";

@@ -122,7 +122,6 @@ private:
    void DrawEditor();
    void DrawNoteEditor(ofRectangle editor, const PlaylistClip& clip);
    void DrawAutomationEditor(ofRectangle editor, const PlaylistClip& clip);
-   void DrawSnapshotPanel(ofRectangle editor, const PlaylistClip& clip);
    void DrawAudioPanel(ofRectangle editor, const PlaylistClip& clip);
 
    void SyncLoopToTransport(double time);
@@ -139,7 +138,6 @@ private:
    int LaneOrderOf(const PlaylistClip& clip) const;
    bool IsClipSelected() const;
    bool IsNoteClipSelected() const;
-   bool IsSnapshotClipSelected() const;
    bool IsAutomationClipSelected() const;
    bool IsAudioClipSelected() const;
    PlaylistClip* SelectedClip();
@@ -165,9 +163,6 @@ private:
    void ScheduleNoteClips(double windowStart, double windowEnd);
    void OutputAutomation(double bar, double time);
    void FlushPendingOffs(double time);
-   void SyncSnapshotEditor();
-   void TriggerSnapshotClips();
-   void FireSnapshotClip(const PlaylistClip& clip);
 
    PlaylistGrid mGrid;
    TransportListenerInfo* mTransportListenerInfo{ nullptr };
@@ -197,9 +192,6 @@ private:
    ClickButton* mOctDownButton{ nullptr };
    ClickButton* mOctUpButton{ nullptr };
    int mEditOctave{ 4 };
-   IntSlider* mSnapshotIndexSlider{ nullptr };
-   int mSnapshotIndexEdit{ 0 };
-   int mSnapshotSyncClipId{ -2 };
    FloatSlider* mLearnSlider{ nullptr };
    float mLearnValue{ 0 };
    ClickButton* mLoadAudioButton{ nullptr };
@@ -230,8 +222,6 @@ private:
    };
    std::vector<PendingNoteOff> mPendingOffs;
    double mLastWindowEnd{ 0 };
-   double mLastPollBar{ 0 };
-   bool mFirstPollDone{ false };
 
    std::map<int, Sample*> mAudioSamples;
    std::set<std::string> mMissingAudioPaths;

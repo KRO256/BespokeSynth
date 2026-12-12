@@ -38,9 +38,8 @@
 enum class PlaylistClipType
 {
    Note = 0,
-   Snapshot = 1,
-   Audio = 2,
-   Automation = 3
+   Automation = 2,
+   Audio = 3
 };
 
 inline int PlaylistClipTypeToInt(PlaylistClipType type)
@@ -52,8 +51,6 @@ inline PlaylistClipType PlaylistClipTypeFromInt(int value)
 {
    switch (value)
    {
-      case 1:
-         return PlaylistClipType::Snapshot;
       case 2:
          return PlaylistClipType::Audio;
       case 3:
@@ -523,7 +520,9 @@ private:
          std::getline(in, line); //consume end of line
          if (clip.id >= mNextClipId)
             mNextClipId = clip.id + 1;
-         mClips.push_back(clip);
+         // Snapshot clips were retired; old saves may still contain them.
+         if (typeInt != 1)
+            mClips.push_back(clip);
       }
       return true;
    }
