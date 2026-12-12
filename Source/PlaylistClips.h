@@ -253,6 +253,12 @@ public:
       return it == mLanes.end() ? nullptr : &(*it);
    }
 
+   PlaylistLane* FindLaneById(int laneId)
+   {
+      auto it = FindLane(laneId);
+      return it == mLanes.end() ? nullptr : &(*it);
+   }
+
    int LaneOrder(int laneId) const
    {
       for (size_t i = 0; i < mLanes.size(); ++i)

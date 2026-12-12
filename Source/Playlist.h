@@ -32,6 +32,7 @@
 #include "Checkbox.h"
 #include "ClickButton.h"
 #include "Slider.h"
+#include "TextEntry.h"
 #include "INoteSource.h"
 #include "INoteReceiver.h"
 #include "IAudioPoller.h"
@@ -44,7 +45,7 @@
 
 class Sample;
 
-class Playlist : public IDrawableModule, public INoteSource, public INoteReceiver, public IAudioSource, public ITimeListener, public IAudioPoller, public IButtonListener, public IFloatSliderListener, public IIntSliderListener
+class Playlist : public IDrawableModule, public INoteSource, public INoteReceiver, public IAudioSource, public ITimeListener, public IAudioPoller, public IButtonListener, public IFloatSliderListener, public IIntSliderListener, public ITextEntryListener
 {
 public:
    Playlist();
@@ -79,6 +80,7 @@ public:
    void CheckboxUpdated(Checkbox* checkbox, double time) override;
    void FloatSliderUpdated(FloatSlider* slider, float oldVal, double time) override;
    void IntSliderUpdated(IntSlider* slider, int oldVal, double time) override;
+   void TextEntryComplete(TextEntry* entry) override;
 
    void LoadLayout(const ofxJSONElement& moduleInfo) override;
    void SetUpFromSaveData() override;
@@ -86,7 +88,7 @@ public:
 
    void SaveState(FileStreamOut& out) override;
    void LoadState(FileStreamIn& in, int rev) override;
-   int GetModuleSaveStateRev() const override { return 4; }
+   int GetModuleSaveStateRev() const override { return 5; }
 
    bool ShouldSuppressAutomaticOutputCable() override { return true; }
    bool ShouldSavePatchCableSources() const override { return false; }
@@ -152,6 +154,7 @@ private:
    void CycleKind();
    void ToggleEditorNote(int col, int row);
    void ToggleAutomationPoint(int col, int row);
+   void SyncLaneNameEntry();
    void LoadAudioFileForSelectedClip();
    void EnsureAudioLoaded();
    void ClearAudioSamples();
@@ -212,7 +215,7 @@ private:
    int mPressLaneId{ -1 };
 
    bool mAudioPollerAdded{ false };
-   PatchCableSource* mNoteCable{ nullptr };
+   std::map<int, AdditionalNoteCable*> mLaneNoteCables; //keyed by lane id
    std::map<int, PatchCableSource*> mLaneCables; //keyed by lane id
    PatchCableSource* mAudioCable{ nullptr };
 
@@ -220,6 +223,7 @@ private:
 
    struct PendingNoteOff
    {
+      int laneId{ -1 };
       int pitch{ 60 };
       double endBar{ 0 };
    };
@@ -231,4 +235,7 @@ private:
    std::map<int, Sample*> mAudioSamples;
    std::set<std::string> mMissingAudioPaths;
    double mLastAudioPreStart{ 0 };
+   TextEntry* mLaneNameEntry{ nullptr };
+   std::string mLaneNameEdit;
+   int mLaneNameSyncId{ -2 };
 };
