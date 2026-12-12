@@ -83,7 +83,7 @@ struct PlaylistClip
    double startBar{ 0 }; //in bars (measures), fractional allowed pre-snap
    double lengthBars{ 1 }; //in bars, always >= kMinLengthBars after edits
    std::string reference; //source module path for reference-type clips, empty means embedded
-   int snapshotIndex{ -1 }; //snapshot clips only
+   int snapshotIndex{ -1 }; //legacy field, kept for save-format compatibility
    std::string samplePath; //audio clips only, stored like SamplePlayer (relative when possible)
    std::vector<PlaylistNoteEvent> notes; //embedded note clips
    std::vector<PlaylistAutomationPoint> automation; //embedded automation clips

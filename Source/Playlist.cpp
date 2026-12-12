@@ -602,7 +602,7 @@ PatchCableSource* Playlist::LaneOutputCable(const PlaylistLane& lane)
       auto it = mLaneAudioCables.find(lane.id);
       return (it == mLaneAudioCables.end()) ? nullptr : it->second;
    }
-   return nullptr; //snapshot lanes have no output
+   return nullptr; //no output for this lane kind
 }
 
 void Playlist::FanOutCable(PatchCableSource* source, PlaylistClipType kind)
@@ -1683,7 +1683,7 @@ void Playlist::SaveState(FileStreamOut& out)
       else
       {
          PatchCableSource dummy(this, kConnectionType_Special);
-         dummy.SaveState(out); //snapshot lanes have no output; keep the slot aligned
+         dummy.SaveState(out); //no output for this lane kind; keep the slot aligned
       }
    }
 }
