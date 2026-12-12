@@ -32,22 +32,36 @@
 #include "Checkbox.h"
 #include "ClickButton.h"
 #include "Slider.h"
+#include "INoteSource.h"
+#include "INoteReceiver.h"
+#include "IAudioPoller.h"
+#include "readerwriterqueue.h"
 
-class Playlist : public IDrawableModule, public ITimeListener, public IButtonListener, public IFloatSliderListener, public IIntSliderListener
+class Playlist : public IDrawableModule, public INoteSource, public INoteReceiver, public ITimeListener, public IAudioPoller, public IButtonListener, public IFloatSliderListener, public IIntSliderListener
 {
 public:
    Playlist();
    ~Playlist();
    static IDrawableModule* Create() { return new Playlist(); }
    static bool AcceptsAudio() { return false; }
-   static bool AcceptsNotes() { return false; }
+   static bool AcceptsNotes() { return true; }
    static bool AcceptsPulses() { return false; }
 
    void CreateUIControls() override;
    void Init() override;
 
+   //INoteReceiver (reference capture input)
+   void PlayNote(NoteMessage note) override;
+   void SendCC(int control, int value, int voiceIdx = -1) override
+   {
+      // intentionally ignored; only notes are captured (NoteCanvas precedent)
+   }
+
    //ITimeListener
    void OnTimeEvent(double time) override;
+
+   //IAudioPoller (note clip scheduling)
+   void OnTransportAdvanced(float amount) override;
 
    void ButtonClicked(ClickButton* button, double time) override;
    void CheckboxUpdated(Checkbox* checkbox, double time) override;
@@ -65,6 +79,7 @@ public:
    bool IsEnabled() const override { return true; }
 
 protected:
+   void Poll() override;
    void OnClicked(float x, float y, bool right) override;
    bool MouseMoved(float x, float y) override;
    void MouseReleased() override;
@@ -83,11 +98,23 @@ private:
 
    void SyncLoopToTransport(double time);
    float TimelineTop() const;
+   float TimelineHeight() const;
    ofRectangle TimelineRect();
    ofRectangle ClipRect(const PlaylistClip& clip);
    int TrackAt(float y);
    double BarAt(float x);
    const PlaylistClip* ClipAt(float x, float y);
+   bool IsNoteClipSelected() const;
+   PlaylistClip* SelectedClip();
+   float EditorTop() const;
+   ofRectangle EditorRect();
+   int EditorCols() const;
+   double BeatsPerBar() const;
+   void ToggleEditorNote(int col, int row);
+   void DrainCaptureQueue();
+   void RecordCapturedNote(const NoteMessage& note);
+   void ScheduleNoteClips(double windowStart, double windowEnd);
+   void FlushPendingOffs(double time);
 
    PlaylistGrid mGrid;
    TransportListenerInfo* mTransportListenerInfo{ nullptr };
@@ -105,6 +132,23 @@ private:
    ClickButton* mResetButton{ nullptr };
    ClickButton* mDeleteButton{ nullptr };
    ClickButton* mDuplicateButton{ nullptr };
+   ClickButton* mLinkButton{ nullptr };
+   ClickButton* mOctDownButton{ nullptr };
+   ClickButton* mOctUpButton{ nullptr };
+   Checkbox* mCaptureCheckbox{ nullptr };
+   bool mCaptureArmed{ false };
+   bool mAudioPollerAdded{ false };
+   int mEditOctave{ 4 };
+
+   moodycamel::ReaderWriterQueue<NoteMessage> mCaptureQueue{ 256 };
+
+   struct PendingNoteOff
+   {
+      int pitch{ 60 };
+      double endBar{ 0 };
+   };
+   std::vector<PendingNoteOff> mPendingOffs;
+   double mLastWindowEnd{ 0 };
 
    int mSelectedClipId{ -1 };
    int mDragClipId{ -1 };

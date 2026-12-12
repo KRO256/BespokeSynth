@@ -55,10 +55,26 @@ int main()
    Check(grid.GetClipsAtBar(8.0).size() == 1, "clips at bar");
    Check(grid.GetClipsAtBar(2.0).empty(), "no clips at empty bar");
 
+   // Loop-aware trigger detection.
+   Check(PlaylistGrid::BeatsToBars(4.0, 4.0) == 1.0, "beats to bars");
+   Check(PlaylistGrid::BeatsToBars(2.0, 0.0) == 0.0, "beats to bars guards zero");
+   Check(PlaylistGrid::IsBarTriggered(5.0, 4.0, 6.0, false, 0, 0), "trigger inside window");
+   Check(!PlaylistGrid::IsBarTriggered(4.0, 4.0, 6.0, false, 0, 0), "window start is exclusive");
+   Check(PlaylistGrid::IsBarTriggered(6.0, 4.0, 6.0, false, 0, 0), "window end is inclusive");
+   Check(!PlaylistGrid::IsBarTriggered(7.0, 4.0, 6.0, false, 0, 0), "trigger outside window");
+   Check(!PlaylistGrid::IsBarTriggered(5.0, 6.0, 6.0, false, 0, 0), "empty window never triggers");
+   Check(PlaylistGrid::IsBarTriggered(5.5, 9.4, 9.6, true, 4, 8), "loop wrap triggers");
+   Check(!PlaylistGrid::IsBarTriggered(6.5, 9.4, 9.6, true, 4, 8), "loop wrap misses");
+   Check(PlaylistGrid::IsBarTriggered(4.05, 7.9, 8.1, true, 4, 8), "window across loop boundary triggers head");
+   Check(PlaylistGrid::IsBarTriggered(7.95, 7.9, 8.1, true, 4, 8), "window across loop boundary triggers tail");
+   Check(PlaylistGrid::IsBarTriggered(5.0, 4.0, 12.0, true, 4, 8), "full loop coverage triggers");
+   Check(PlaylistGrid::IsBarTriggered(5.0, 4.0, 5.5, true, 8, 8), "degenerate loop falls back to raw");
+   Check(!PlaylistGrid::IsBarTriggered(9.0, 4.0, 5.5, true, 8, 8), "degenerate loop raw miss");
+
    // Loop wrapping.
    grid.SetLoop(true, 4, 8);
    Check(grid.WrapBarForLoop(9.5) == 5.5, "loop wrap");
-   Check(grid.WrapBarForLoop(2.0) == 2.0 || grid.WrapBarForLoop(6.0) == 6.0, "loop passthrough/no-op sanity");
+   Check(grid.WrapBarForLoop(2.0) == 6.0, "positions below the loop wrap into it");
    grid.SetLoop(false, 4, 8);
    Check(grid.WrapBarForLoop(9.5) == 9.5, "loop disabled passthrough");
 

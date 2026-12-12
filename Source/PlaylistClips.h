@@ -108,6 +108,41 @@ public:
    static constexpr double kMinLengthBars = 1.0;
    static constexpr double kMaxBars = 4096.0;
 
+   static double BeatsToBars(double beats, double beatsPerBar)
+   {
+      if (beatsPerBar <= 0)
+         return 0;
+      return beats / beatsPerBar;
+   }
+
+   static double WrapIntoLoop(double bar, int loopStart, double length)
+   {
+      double rel = std::fmod(bar - (double)loopStart, length);
+      if (rel < 0)
+         rel += length;
+      return (double)loopStart + rel;
+   }
+
+   // Loop-aware trigger test: does an event at eventBar fall inside the
+   // half-open scheduling window (windowStart, windowEnd]? Pure function.
+   static bool IsBarTriggered(double eventBar, double windowStart, double windowEnd, bool loopEnabled, int loopStart, int loopEnd)
+   {
+      if (!(windowEnd > windowStart))
+         return false;
+      if (!loopEnabled || loopEnd <= loopStart)
+         return eventBar > windowStart && eventBar <= windowEnd;
+      double length = (double)(loopEnd - loopStart);
+      if (windowEnd - windowStart >= length)
+         return true; //window covers the whole loop, so every loop-relative position triggers
+      double event = WrapIntoLoop(eventBar, loopStart, length);
+      double start = WrapIntoLoop(windowStart, loopStart, length);
+      double end = WrapIntoLoop(windowEnd, loopStart, length);
+      if (end >= start)
+         return event > start && event <= end;
+      // Window spans the loop boundary; it covers (start, loopEnd) and [loopStart, end].
+      return event > start || event <= end;
+   }
+
    int GetNumTracks() const { return (int)mTracks.size(); }
    int GetNumClips() const { return (int)mClips.size(); }
    const std::vector<PlaylistTrack>& GetTracks() const { return mTracks; }
